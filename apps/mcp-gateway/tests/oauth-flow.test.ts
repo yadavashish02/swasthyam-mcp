@@ -110,8 +110,13 @@ describe("OAuth flow", () => {
       url: authorizeUrl(clientId, { redirect_uri: "https://evil.example/cb" }),
       headers: {},
     });
-    assert.notEqual(header(foreign.headers, "location") ?? "", "https://evil.example/cb");
-    assert.equal((header(foreign.headers, "location") ?? "").startsWith("https://evil.example/"), false);
+    const foreignLocation = header(foreign.headers, "location");
+    if (foreignLocation) {
+      const redirected = new URL(foreignLocation, BASE);
+      assert.notEqual(redirected.hostname.toLowerCase(), "evil.example");
+      assert.equal(redirected.username, "");
+      assert.equal(redirected.password, "");
+    }
   });
 
   test("a completed login issues tokens that are stored only as hashes", async () => {

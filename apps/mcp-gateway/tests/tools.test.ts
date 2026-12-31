@@ -73,8 +73,12 @@ describe("tool handlers", () => {
       { query: "रोटी", locale: "hi" },
       ctx(backend.client),
     );
-    assert.equal(backend.calls[0].path.startsWith("/v1/foods/search"), true);
-    assert.match(backend.calls[0].path, /locale=hi/);
+    assert.equal(backend.calls.length, 1);
+    assert.equal(backend.calls[0].method, "GET");
+    const search = new URL(backend.calls[0].path, "http://127.0.0.1");
+    assert.equal(search.pathname, "/v1/foods/search");
+    assert.equal(search.searchParams.get("q"), "रोटी");
+    assert.equal(search.searchParams.get("locale"), "hi");
   });
 
   test("lookup_barcode and get_food_macros read the catalog as the token user", async () => {
