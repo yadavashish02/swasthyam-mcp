@@ -32,6 +32,16 @@ TEST(goals_progress_and_history_for_a_past_day) {
     auto past_after_zone = engine.get_goal_progress("user-a", std::string("2026-03-14"));
     REQUIRE_OK(past_after_zone);
     CHECK_NEAR(*past_after_zone.value().goals.daily_calories, 2000, 0.001);
+
+    Goals rolled = g;
+    rolled.daily_calories = 1600;
+    REQUIRE_OK(engine.set_nutrition_goals("user-a", rolled));
+    auto still_fifteenth = engine.get_goal_progress("user-a", std::string("2026-03-15"));
+    REQUIRE_OK(still_fifteenth);
+    CHECK_NEAR(*still_fifteenth.value().goals.daily_calories, 1800, 0.001);
+    auto fourteenth = engine.get_goal_progress("user-a", std::string("2026-03-14"));
+    REQUIRE_OK(fourteenth);
+    CHECK_NEAR(*fourteenth.value().goals.daily_calories, 1600, 0.001);
 }
 
 TEST(activity_credit_is_reported_beside_the_unchanged_goal) {

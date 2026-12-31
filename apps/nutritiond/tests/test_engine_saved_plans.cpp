@@ -18,6 +18,10 @@ TEST(saved_meal_id_wins_over_a_later_name_that_copies_it) {
     REQUIRE_OK(first);
     REQUIRE_ERR(engine.save_meal("user-a", first.value().id, meal_req("upma", macros(220, 6, 40, 4))),
                 ErrorCode::conflict);
+    std::string folded_id = first.value().id;
+    if (!folded_id.empty()) folded_id[0] = static_cast<char>(folded_id[0] - 'a' + 'A');
+    REQUIRE_ERR(engine.save_meal("user-a", folded_id, meal_req("upma", macros(220, 6, 40, 4))),
+                ErrorCode::conflict);
     auto second = engine.save_meal("user-a", "Upma", meal_req("upma", macros(220, 6, 40, 4)));
     REQUIRE_OK(second);
     auto logged = engine.log_saved_meal("user-a", first.value().id, 1, {}, {}, std::nullopt);

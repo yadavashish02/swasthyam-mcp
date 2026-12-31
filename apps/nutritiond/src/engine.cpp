@@ -123,10 +123,15 @@ std::string nutrients_basis(const Nutrients& n) {
     return out;
 }
 
+bool catalog_visible(const CatalogFood& food, const UserId& user_id) {
+    if (food.source != FoodSource::user && !food.owner_id) return true;
+    return food.owner_id.has_value() && *food.owner_id == user_id;
+}
+
 const CatalogFood* find_food(const std::vector<CatalogFood>& catalog, std::string_view id,
                              const UserId& user_id) {
     for (const auto& f : catalog) {
-        if (f.source == FoodSource::user && f.owner_id && *f.owner_id != user_id) continue;
+        if (!catalog_visible(f, user_id)) continue;
         if (f.id == id || f.source_id == id) return &f;
     }
     return nullptr;
@@ -138,7 +143,7 @@ const CatalogFood* find_food_for_ref(const std::vector<CatalogFood>& catalog, co
         std::string digits = normalize_barcode(ref.id);
         if (digits.empty()) return nullptr;
         for (const auto& f : catalog) {
-            if (f.source == FoodSource::user && f.owner_id && *f.owner_id != user_id) continue;
+            if (!catalog_visible(f, user_id)) continue;
             if (f.barcode && normalize_barcode(*f.barcode) == digits) return &f;
             if (f.id == ref.id || f.source_id == ref.id) return &f;
         }
@@ -146,6 +151,7 @@ const CatalogFood* find_food_for_ref(const std::vector<CatalogFood>& catalog, co
     }
     if (ref.source == FoodSource::usda) {
         for (const auto& f : catalog) {
+            if (!catalog_visible(f, user_id)) continue;
             if (f.source == FoodSource::usda && (f.id == ref.id || f.source_id == ref.id)) return &f;
         }
         return nullptr;
@@ -239,8 +245,12 @@ Goals goals_on_date(const std::unordered_map<UserId, std::vector<std::pair<std::
         return g == goals.end() ? Goals{} : g->second;
     }
     const Goals* chosen = &hit->second.front().second;
+    std::string best;
     for (const auto& row : hit->second) {
-        if (row.first <= date) chosen = &row.second;
+        if (row.first <= date && row.first >= best) {
+            best = row.first;
+            chosen = &row.second;
+        }
     }
     return *chosen;
 }
@@ -494,9 +504,10 @@ Result<SavedMeal> Engine::save_meal(const UserId& user_id, std::string_view name
         if (impl_->saved[user_id].size() >= static_cast<std::size_t>(kMaxSavedMeals)) {
             invalid("saved meal limit reached");
         }
+        std::string folded = ascii_lower(n);
         for (const auto& s : impl_->saved[user_id]) {
-            if (ascii_lower(s.name) == ascii_lower(n)) fail(ErrorCode::conflict, "saved meal name exists");
-            if (s.id == n) fail(ErrorCode::conflict, "saved meal name exists");
+            if (ascii_lower(s.name) == folded) fail(ErrorCode::conflict, "saved meal name exists");
+            if (ascii_lower(s.id) == folded) fail(ErrorCode::conflict, "saved meal name exists");
         }
         auto built = build_meal_body(req, impl_->catalog, user_id);
         SavedMeal saved;
@@ -527,7 +538,7 @@ Result<Meal> Engine::log_saved_meal(const UserId& user_id, std::string_view name
         const SavedMeal* found = nullptr;
         std::string q = ascii_lower(normalize_name(name));
         for (const auto& s : impl_->saved[user_id]) {
-            if (s.id == name) {
+            if (ascii_lower(s.id) == q) {
                 found = &s;
                 break;
             }
@@ -573,7 +584,9 @@ Result<SavedMeal> Engine::update_saved_meal(const UserId& user_id, const Id& id,
             if (s.id != id && ascii_lower(s.name) == ascii_lower(n)) {
                 fail(ErrorCode::conflict, "saved meal name exists");
             }
-            if (s.id != id && s.id == n) fail(ErrorCode::conflict, "saved meal name exists");
+            if (s.id != id && ascii_lower(s.id) == ascii_lower(n)) {
+                fail(ErrorCode::conflict, "saved meal name exists");
+            }
         }
         auto built = build_meal_body(req, impl_->catalog, user_id);
         it->name = n;
@@ -754,7 +767,7 @@ Result<CatalogFood> Engine::lookup_barcode(const UserId& user_id, std::string_vi
         if (digits.empty()) invalid("invalid barcode");
         for (const auto& f : impl_->catalog) {
             if (f.barcode && normalize_barcode(*f.barcode) == digits) {
-                if (f.source == FoodSource::user && f.owner_id && *f.owner_id != user_id) continue;
+                if (!catalog_visible(f, user_id)) continue;
                 return Result<CatalogFood>::success(f);
             }
         }
@@ -1080,7 +1093,6 @@ Result<void> Engine::delete_sleep(const UserId& user_id, const Id& id) {
 
 Result<Goals> Engine::set_nutrition_goals(const UserId& user_id, const Goals& goals) {
     return guarded([&] {
-        unwrap(ensure_profile(user_id));
         auto profile = unwrap(ensure_profile(user_id));
         impl_->goals[user_id] = goals;
         impl_->goal_history[user_id].push_back({today_of(profile, *impl_->clock), goals});

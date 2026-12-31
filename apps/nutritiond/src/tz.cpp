@@ -754,7 +754,7 @@ ParseLoggedAtResult parse_logged_at(std::optional<std::string_view> raw, std::st
                     (text.size() > 19 && text.find('-', 11) != std::string::npos)) {
                     return fail_parse(LoggedAtFailure::offset_date_not_a_calendar_date);
                 }
-                return fail_parse(LoggedAtFailure::local_time_does_not_exist);
+                return fail_parse(LoggedAtFailure::bare_date_not_a_calendar_date);
             }
         }
         return fail_parse(LoggedAtFailure::unrecognized_format);

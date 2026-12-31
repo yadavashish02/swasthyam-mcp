@@ -90,6 +90,9 @@ TEST(parse_logged_at_offset_is_absolute) {
 
 TEST(parse_logged_at_rejects_impossible_dates_and_junk) {
     CHECK(!parse_logged_at("2026-02-30", "UTC").ok);
+    auto impossible_local = parse_logged_at("2026-02-30T12:00", "UTC");
+    CHECK(!impossible_local.ok);
+    CHECK_EQ(impossible_local.reason, LoggedAtFailure::bare_date_not_a_calendar_date);
     CHECK(!parse_logged_at("2026-13-01", "UTC").ok);
     CHECK(!parse_logged_at("yesterday", "UTC").ok);
     CHECK(!parse_logged_at(std::nullopt, "UTC").ok);
