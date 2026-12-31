@@ -1,0 +1,26 @@
+name: Grok PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    # Skip fork PRs so secrets aren't exposed
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Grok Build PR Review
+        uses: 0xr3ngar/grok-build-review-action@v1
+        with:
+          grok_auth_json: ${{ secrets.GROK_AUTH_JSON }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
