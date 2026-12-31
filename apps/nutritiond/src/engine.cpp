@@ -641,6 +641,7 @@ Result<std::vector<PlannedMeal>> Engine::get_meal_plan(const UserId& user_id, st
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(start);
         require_calendar(end);
+        inclusive_days(start, end);
         std::vector<PlannedMeal> out;
         for (const auto& p : impl_->planned[user_id]) {
             std::string date = date_in_tz(p.planned_for, profile.timezone);

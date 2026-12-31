@@ -146,4 +146,8 @@ TEST(plan_window_and_update_are_limited) {
                                               std::string("idli sambar"), std::nullopt);
     REQUIRE_OK(updated);
     CHECK_EQ(updated.value().description, "idli sambar");
+    REQUIRE_ERR(engine.get_meal_plan("user-a", "2026-03-20", "2026-03-15"), ErrorCode::invalid_argument);
+    auto window = engine.get_meal_plan("user-a", "2026-03-15", "2026-03-16");
+    REQUIRE_OK(window);
+    CHECK_EQ(window.value().size(), 1u);
 }
