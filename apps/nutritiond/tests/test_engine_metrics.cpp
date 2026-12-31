@@ -58,6 +58,18 @@ TEST(sleep_one_entry_per_wake_date) {
     REQUIRE_ERR(engine.log_sleep("user-a", in), ErrorCode::conflict);
 }
 
+TEST(log_sleep_refuses_an_impossible_calendar_date) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    SleepInput in;
+    in.date = "2026-02-30";
+    in.asleep_minutes = 450;
+    REQUIRE_ERR(engine.log_sleep("user-a", in), ErrorCode::invalid_argument);
+    auto rows = engine.get_sleep("user-a", "2026-02-01", "2026-03-15");
+    REQUIRE_OK(rows);
+    CHECK_EQ(rows.value().size(), 0u);
+}
+
 TEST(sleep_date_does_not_move_when_timezone_changes) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);

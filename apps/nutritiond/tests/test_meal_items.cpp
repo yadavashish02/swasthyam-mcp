@@ -84,6 +84,19 @@ TEST(saved_meal_servings_then_item_amounts_then_leave_out) {
     CHECK_NEAR(*out.totals.calories, 120, 0.5);
 }
 
+TEST(oversized_numeric_item_ref_is_refused) {
+    MealItem roti;
+    roti.position = 1;
+    roti.name = "roti";
+    roti.amount = 40;
+    roti.unit = "g";
+    roti.nutrients = macros(120, 4, 22, 2);
+
+    SavedMealScale scale;
+    scale.leave_out = {"9999999999"};
+    CHECK_ERROR(scale_saved_meal({roti}, macros(120, 4, 22, 2), scale), ErrorCode::invalid_argument);
+}
+
 TEST(normalize_name_trims_and_is_case_ready) {
     CHECK_EQ(normalize_name("  Dal Tadka  "), "Dal Tadka");
 }

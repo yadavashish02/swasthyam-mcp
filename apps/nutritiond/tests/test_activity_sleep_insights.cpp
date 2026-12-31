@@ -51,6 +51,14 @@ TEST(sleep_rejects_future_wake_and_impossible_span) {
     CHECK(sleep_entry_error(in, "2026-03-15", "Asia/Kolkata", kNoonIstMs).has_value());
 }
 
+TEST(sleep_rejects_an_impossible_calendar_date) {
+    SleepInput in;
+    in.asleep_minutes = 450;
+    CHECK(sleep_entry_error(in, "2026-02-30", "Asia/Kolkata", kNoonIstMs).has_value());
+    CHECK(sleep_entry_error(in, "2026-02-29", "Asia/Kolkata", kNoonIstMs).has_value());
+    CHECK(!sleep_entry_error(in, "2026-03-15", "Asia/Kolkata", kNoonIstMs).has_value());
+}
+
 TEST(daily_buckets_follow_local_day_and_keep_empty_days) {
     Meal late;
     late.logged_at = "2026-03-14T20:00:00Z";  // 01:30 IST on the 15th

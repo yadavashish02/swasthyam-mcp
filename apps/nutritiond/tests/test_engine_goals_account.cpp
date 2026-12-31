@@ -95,6 +95,50 @@ TEST(import_keeps_identical_rows_and_replay_is_a_noop) {
     CHECK_EQ(day.value().size(), 2u);
 }
 
+TEST(import_fingerprint_includes_meal_type_every_nutrient_and_full_precision) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    ImportRow row;
+    row.logged_at = "2026-03-10";
+    row.description = "imported poha";
+    row.meal_type = MealType::lunch;
+    row.nutrients = macros(300, 8, 50, 6);
+    auto first = engine.bulk_import_meals("user-a", {row});
+    REQUIRE_OK(first);
+    CHECK_EQ(first.value().rows[0].status, "inserted");
+
+    ImportRow with_fiber = row;
+    with_fiber.nutrients.fiber_g = 4;
+    auto fiber = engine.bulk_import_meals("user-a", {with_fiber});
+    REQUIRE_OK(fiber);
+    CHECK_EQ(fiber.value().rows[0].status, "inserted");
+
+    ImportRow dinner = row;
+    dinner.meal_type = MealType::dinner;
+    auto typed = engine.bulk_import_meals("user-a", {dinner});
+    REQUIRE_OK(typed);
+    CHECK_EQ(typed.value().rows[0].status, "inserted");
+
+    ImportRow precise = row;
+    precise.nutrients.calories = 1234.56;
+    auto first_precise = engine.bulk_import_meals("user-a", {precise});
+    REQUIRE_OK(first_precise);
+    CHECK_EQ(first_precise.value().rows[0].status, "inserted");
+
+    precise.nutrients.calories = 1234.564;
+    auto second_precise = engine.bulk_import_meals("user-a", {precise});
+    REQUIRE_OK(second_precise);
+    CHECK_EQ(second_precise.value().rows[0].status, "inserted");
+
+    auto replay = engine.bulk_import_meals("user-a", {row});
+    REQUIRE_OK(replay);
+    CHECK_EQ(replay.value().rows[0].status, "deduplicated");
+
+    auto day = engine.get_meals_by_date("user-a", "2026-03-10");
+    REQUIRE_OK(day);
+    CHECK_EQ(day.value().size(), 5u);
+}
+
 TEST(import_null_nutrient_is_not_zero_and_skips_added_sugar_gate) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);

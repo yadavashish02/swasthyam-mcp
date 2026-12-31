@@ -28,6 +28,25 @@ TEST(log_saved_meal_copies_and_later_edits_do_not_rewrite_history) {
     CHECK_NEAR(*still.value().nutrients.calories, 300, 0.5);
 }
 
+TEST(totals_only_saved_meal_refuses_servings_outside_the_limit) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    REQUIRE_OK(engine.save_meal("user-a", "Poha", meal_req("poha", macros(300, 8, 50, 6))));
+
+    REQUIRE_ERR(engine.log_saved_meal("user-a", "Poha", 0, {}, {}, std::nullopt),
+                ErrorCode::invalid_argument);
+    REQUIRE_ERR(engine.log_saved_meal("user-a", "Poha", 21, {}, {}, std::nullopt),
+                ErrorCode::invalid_argument);
+
+    auto logged = engine.log_saved_meal("user-a", "Poha", 20, {}, {}, std::nullopt);
+    REQUIRE_OK(logged);
+    CHECK_NEAR(*logged.value().nutrients.calories, 6000, 0.5);
+
+    auto today = engine.get_meals_today("user-a");
+    REQUIRE_OK(today);
+    CHECK_EQ(today.value().size(), 1u);
+}
+
 TEST(planned_meal_does_not_count_until_confirmed) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);
