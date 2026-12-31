@@ -22,6 +22,15 @@ TEST(weight_plausible_range_is_a_typo_guard) {
     CHECK_THROWS(to_grams(NAN, WeightUnit::kg));
 }
 
+TEST(huge_weight_and_length_do_not_wrap_into_the_stored_range) {
+    CHECK_EQ(to_grams(20, WeightUnit::kg), 20000);
+    CHECK_EQ(to_grams(500, WeightUnit::kg), 500000);
+    CHECK_THROWS(to_grams(536870992, WeightUnit::kg));
+    CHECK_THROWS(to_grams(-536870992, WeightUnit::kg));
+    CHECK_THROWS(to_millimetres(2147483728, LengthUnit::cm));
+    CHECK_THROWS(to_millimetres(-2147483728, LengthUnit::cm));
+}
+
 TEST(pick_write_unit_refuses_to_guess) {
     CHECK(pick_write_unit(WeightUnit::lb, WeightUnit::kg) == WeightUnit::lb);
     CHECK(pick_write_unit(std::nullopt, WeightUnit::lb) == WeightUnit::lb);

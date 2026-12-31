@@ -109,6 +109,62 @@ TEST(totals_only_update_is_refused_when_meal_has_items) {
     REQUIRE_ERR(engine.update_meal("user-a", upd), ErrorCode::invalid_argument);
 }
 
+TEST(refused_update_leaves_the_stored_meal_unchanged) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    auto req = meal_req("thali", {});
+    req.items = {item("roti", 120, 4, 22, 2)};
+    req.logged_at = "2026-03-15T12:00";
+    auto logged = engine.log_meal("user-a", req);
+    REQUIRE_OK(logged);
+
+    UpdateMealRequest totals_refusal;
+    totals_refusal.meal_id = logged.value().id;
+    totals_refusal.description = "changed";
+    totals_refusal.logged_at = "2026-03-15T09:00";
+    totals_refusal.notes = "moved";
+    totals_refusal.totals = macros(999, 1, 1, 1);
+    REQUIRE_ERR(engine.update_meal("user-a", totals_refusal), ErrorCode::invalid_argument);
+
+    auto after_totals = engine.get_meal("user-a", logged.value().id);
+    REQUIRE_OK(after_totals);
+    CHECK_EQ(after_totals.value().description, "thali");
+    CHECK_EQ(after_totals.value().logged_at, logged.value().logged_at);
+    CHECK(!after_totals.value().notes.has_value());
+
+    auto bad_item = item("dal", 180, 10, 20, 4);
+    bad_item.nutrients.fat_g.reset();
+    UpdateMealRequest items_refusal;
+    items_refusal.meal_id = logged.value().id;
+    items_refusal.description = "also changed";
+    items_refusal.items = std::vector<MealItemInput>{bad_item};
+    REQUIRE_ERR(engine.update_meal("user-a", items_refusal), ErrorCode::invalid_argument);
+
+    auto after_items = engine.get_meal("user-a", logged.value().id);
+    REQUIRE_OK(after_items);
+    CHECK_EQ(after_items.value().description, "thali");
+    CHECK_EQ(after_items.value().items.size(), 1u);
+    CHECK_EQ(after_items.value().items[0].name, "roti");
+}
+
+TEST(empty_idempotency_key_does_not_replay_an_unkeyed_meal) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    auto first = engine.log_meal("user-a", meal_req("poha", macros(300, 8, 50, 6)));
+    REQUIRE_OK(first);
+
+    auto second_req = meal_req("upma", macros(280, 7, 45, 5));
+    second_req.idempotency_key = "";
+    auto second = engine.log_meal("user-a", second_req);
+    REQUIRE_OK(second);
+    CHECK(first.value().id != second.value().id);
+    CHECK_EQ(second.value().description, "upma");
+
+    auto today = engine.get_meals_today("user-a");
+    REQUIRE_OK(today);
+    CHECK_EQ(today.value().size(), 2u);
+}
+
 TEST(search_meals_matches_description_and_item_names) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);
@@ -137,4 +193,16 @@ TEST(future_manual_meal_is_refused) {
     auto req = meal_req("tomorrow", macros(100, 1, 1, 1));
     req.logged_at = "2026-03-16";
     REQUIRE_ERR(engine.log_meal("user-a", req), ErrorCode::invalid_argument);
+}
+
+TEST(dst_gap_manual_meal_is_refused) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    REQUIRE_OK(engine.set_timezone("user-a", "America/Los_Angeles"));
+    auto req = meal_req("gap snack", macros(100, 1, 1, 1));
+    req.logged_at = "2024-03-10T02:30";
+    REQUIRE_ERR(engine.log_meal("user-a", req), ErrorCode::invalid_argument);
+    auto day = engine.get_meals_by_date("user-a", "2024-03-10");
+    REQUIRE_OK(day);
+    CHECK_EQ(day.value().size(), 0u);
 }

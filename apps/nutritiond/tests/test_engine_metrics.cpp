@@ -32,6 +32,47 @@ TEST(weight_requires_a_unit_and_stores_grams) {
                 ErrorCode::invalid_argument);
 }
 
+TEST(unrealistic_weight_and_body_length_are_refused) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+
+    REQUIRE_ERR(engine.log_weight("user-a", 600, WeightUnit::kg, std::nullopt),
+                ErrorCode::invalid_argument);
+    REQUIRE_ERR(engine.log_weight("user-a", 536870992, WeightUnit::kg, std::nullopt),
+                ErrorCode::invalid_argument);
+    auto weights = engine.get_weight_today("user-a");
+    REQUIRE_OK(weights);
+    CHECK_EQ(weights.value().size(), 0u);
+
+    auto stored = engine.log_weight("user-a", 75.5, WeightUnit::kg, std::nullopt);
+    REQUIRE_OK(stored);
+    REQUIRE_ERR(engine.update_weight("user-a", stored.value().id, 536870992, WeightUnit::kg),
+                ErrorCode::invalid_argument);
+    auto after = engine.get_weight_today("user-a");
+    REQUIRE_OK(after);
+    CHECK_EQ(after.value().size(), 1u);
+    CHECK_EQ(after.value()[0].weight_g, 75500);
+
+    REQUIRE_OK(engine.set_length_unit("user-a", LengthUnit::cm));
+    REQUIRE_ERR(engine.log_body_measurement("user-a", BodyKind::waist, 400, LengthUnit::cm, std::nullopt),
+                ErrorCode::invalid_argument);
+    REQUIRE_ERR(engine.log_body_measurement("user-a", BodyKind::waist, 2147483728, LengthUnit::cm,
+                                            std::nullopt),
+                ErrorCode::invalid_argument);
+    auto bodies = engine.get_body_measurements("user-a", BodyKind::waist);
+    REQUIRE_OK(bodies);
+    CHECK_EQ(bodies.value().size(), 0u);
+
+    auto waist = engine.log_body_measurement("user-a", BodyKind::waist, 80, LengthUnit::cm, std::nullopt);
+    REQUIRE_OK(waist);
+    REQUIRE_ERR(engine.update_body_measurement("user-a", waist.value().id, 2147483728, LengthUnit::cm),
+                ErrorCode::invalid_argument);
+    auto kept = engine.get_body_measurements("user-a", BodyKind::waist);
+    REQUIRE_OK(kept);
+    CHECK_EQ(kept.value().size(), 1u);
+    CHECK_EQ(kept.value()[0].value_mm, 800);
+}
+
 TEST(weight_retry_dedupes) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);
@@ -56,6 +97,18 @@ TEST(sleep_one_entry_per_wake_date) {
 
     in.asleep_minutes = 400;
     REQUIRE_ERR(engine.log_sleep("user-a", in), ErrorCode::conflict);
+}
+
+TEST(log_sleep_refuses_an_impossible_calendar_date) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    SleepInput in;
+    in.date = "2026-02-30";
+    in.asleep_minutes = 450;
+    REQUIRE_ERR(engine.log_sleep("user-a", in), ErrorCode::invalid_argument);
+    auto rows = engine.get_sleep("user-a", "2026-02-01", "2026-03-15");
+    REQUIRE_OK(rows);
+    CHECK_EQ(rows.value().size(), 0u);
 }
 
 TEST(sleep_date_does_not_move_when_timezone_changes) {

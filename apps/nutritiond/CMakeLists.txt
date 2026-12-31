@@ -4,7 +4,8 @@ project(nutritiond LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_library(nutritiond_core src/stubs.cpp)
+file(GLOB NUTRITIOND_SRC src/*.cpp)
+add_library(nutritiond_core ${NUTRITIOND_SRC})
 target_include_directories(nutritiond_core PUBLIC include)
 
 file(GLOB NUTRITIOND_TESTS tests/test_*.cpp)

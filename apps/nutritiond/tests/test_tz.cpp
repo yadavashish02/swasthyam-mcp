@@ -1,6 +1,11 @@
 #include "harness.hpp"
 #include "swasthyam/tz.hpp"
 
+#include <atomic>
+#include <string>
+#include <thread>
+#include <vector>
+
 using namespace swasthyam;
 
 TEST(tz_accepts_iana_and_rejects_junk) {
@@ -85,9 +90,59 @@ TEST(parse_logged_at_offset_is_absolute) {
 
 TEST(parse_logged_at_rejects_impossible_dates_and_junk) {
     CHECK(!parse_logged_at("2026-02-30", "UTC").ok);
+    auto impossible_local = parse_logged_at("2026-02-30T12:00", "UTC");
+    CHECK(!impossible_local.ok);
+    CHECK_EQ(impossible_local.reason, LoggedAtFailure::bare_date_not_a_calendar_date);
     CHECK(!parse_logged_at("2026-13-01", "UTC").ok);
     CHECK(!parse_logged_at("yesterday", "UTC").ok);
     CHECK(!parse_logged_at(std::nullopt, "UTC").ok);
+}
+
+TEST(fall_back_hour_keeps_both_offsets) {
+    auto wall = zoned_wall_clock_to_utc(2024, 11, 3, 1, 30, 0, "America/Los_Angeles");
+    CHECK(!wall.gap);
+    CHECK(wall.ambiguous);
+    CHECK_EQ(wall.instant_utc, "2024-11-03T08:30:00Z");
+    CHECK_EQ(format_local_datetime("2024-11-03T08:30:00Z", "America/Los_Angeles"),
+             "2024-11-03 01:30:00");
+    CHECK_EQ(format_local_datetime("2024-11-03T09:30:00Z", "America/Los_Angeles"),
+             "2024-11-03 01:30:00");
+}
+
+TEST(parse_logged_at_rejects_a_local_time_in_a_dst_gap) {
+    auto wall = zoned_wall_clock_to_utc(2024, 3, 10, 2, 30, 0, "America/Los_Angeles");
+    CHECK(wall.gap);
+
+    auto parsed = parse_logged_at("2024-03-10T02:30", "America/Los_Angeles");
+    CHECK(!parsed.ok);
+    CHECK_EQ(parsed.reason, LoggedAtFailure::local_time_does_not_exist);
+
+    auto after_gap = parse_logged_at("2024-03-10T03:30", "America/Los_Angeles");
+    CHECK(after_gap.ok);
+    CHECK_EQ(format_local_datetime(after_gap.value.instant_utc, "America/Los_Angeles"),
+             "2024-03-10 03:30:00");
+}
+
+TEST(concurrent_zone_lookups_return_the_same_local_day) {
+    const char* zones[] = {"Asia/Kolkata",     "America/Los_Angeles", "UTC",
+                           "Asia/Tokyo",       "Europe/London",       "Australia/Lord_Howe",
+                           "Africa/Cairo",     "America/New_York"};
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 100; ++i) {
+                const char* tz = zones[(t + i) % 8];
+                std::string day = date_in_tz("2024-03-01T07:00:00Z", tz);
+                if (std::string(tz) == "America/Los_Angeles" && day != "2024-02-29") ++failures;
+                if (std::string(tz) == "Asia/Kolkata" && day != "2024-03-01") ++failures;
+                if (std::string(tz) == "UTC" && day != "2024-03-01") ++failures;
+                if (std::string(tz) == "Asia/Tokyo" && day != "2024-03-01") ++failures;
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    CHECK_EQ(failures.load(), 0);
 }
 
 TEST(resolve_write_logged_at_future_rules) {
