@@ -95,6 +95,17 @@ TEST(parse_logged_at_rejects_impossible_dates_and_junk) {
     CHECK(!parse_logged_at(std::nullopt, "UTC").ok);
 }
 
+TEST(fall_back_hour_keeps_both_offsets) {
+    auto wall = zoned_wall_clock_to_utc(2024, 11, 3, 1, 30, 0, "America/Los_Angeles");
+    CHECK(!wall.gap);
+    CHECK(wall.ambiguous);
+    CHECK_EQ(wall.instant_utc, "2024-11-03T08:30:00Z");
+    CHECK_EQ(format_local_datetime("2024-11-03T08:30:00Z", "America/Los_Angeles"),
+             "2024-11-03 01:30:00");
+    CHECK_EQ(format_local_datetime("2024-11-03T09:30:00Z", "America/Los_Angeles"),
+             "2024-11-03 01:30:00");
+}
+
 TEST(parse_logged_at_rejects_a_local_time_in_a_dst_gap) {
     auto wall = zoned_wall_clock_to_utc(2024, 3, 10, 2, 30, 0, "America/Los_Angeles");
     CHECK(wall.gap);

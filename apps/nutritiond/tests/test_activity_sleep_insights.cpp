@@ -51,6 +51,17 @@ TEST(sleep_rejects_future_wake_and_impossible_span) {
     CHECK(sleep_entry_error(in, "2026-03-15", "Asia/Kolkata", kNoonIstMs).has_value());
 }
 
+TEST(implied_wake_at_local_midnight_leaves_the_wake_date) {
+    SleepInput in;
+    in.asleep_minutes = 450;
+    in.bed_time = "2026-03-15T11:00:00Z";  // 16:30 IST, wake lands at 00:00 IST next day
+    const InstantMs after_midnight = kNoonIstMs + 12 * 3600 * 1000;
+    CHECK(sleep_entry_error(in, "2026-03-15", "Asia/Kolkata", after_midnight).has_value());
+
+    in.wake_time = "2026-03-15T18:30:00Z";
+    CHECK(sleep_entry_error(in, "2026-03-15", "Asia/Kolkata", after_midnight).has_value());
+}
+
 TEST(sleep_rejects_an_impossible_calendar_date) {
     SleepInput in;
     in.asleep_minutes = 450;

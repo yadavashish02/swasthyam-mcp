@@ -61,7 +61,7 @@ std::optional<std::string> sleep_entry_error(const SleepInput& input, std::strin
         InstantMs earliest_wake = *bed + static_cast<InstantMs>(input.asleep_minutes) * 60 * 1000;
         if (earliest_wake > latest) return "time asleep has not passed since bed_time";
         InstantMs day_end = parse_utc_iso(zoned_next_day_start_utc(sleep_date, tz));
-        if (earliest_wake > day_end) return "time asleep runs past the wake-up date";
+        if (earliest_wake >= day_end) return "time asleep runs past the wake-up date";
         return std::nullopt;
     }
 

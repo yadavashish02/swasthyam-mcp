@@ -11,6 +11,21 @@ TEST(saved_meal_name_is_unique_ignoring_case) {
     REQUIRE_ERR(engine.save_meal("user-a", "poha", req), ErrorCode::conflict);
 }
 
+TEST(saved_meal_id_wins_over_a_later_name_that_copies_it) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    auto first = engine.save_meal("user-a", "Poha", meal_req("poha", macros(300, 8, 50, 6)));
+    REQUIRE_OK(first);
+    REQUIRE_ERR(engine.save_meal("user-a", first.value().id, meal_req("upma", macros(220, 6, 40, 4))),
+                ErrorCode::conflict);
+    auto second = engine.save_meal("user-a", "Upma", meal_req("upma", macros(220, 6, 40, 4)));
+    REQUIRE_OK(second);
+    auto logged = engine.log_saved_meal("user-a", first.value().id, 1, {}, {}, std::nullopt);
+    REQUIRE_OK(logged);
+    CHECK_EQ(logged.value().saved_meal_id.value_or(""), first.value().id);
+    CHECK_NEAR(*logged.value().nutrients.calories, 300, 0.5);
+}
+
 TEST(log_saved_meal_copies_and_later_edits_do_not_rewrite_history) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);

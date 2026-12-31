@@ -110,6 +110,28 @@ TEST(user_stated_beats_estimate_but_not_a_verified_record) {
     CHECK(out.sources.carbs_g->source == NutrientSource::estimate);
 }
 
+TEST(serving_ref_without_a_serving_size_stays_an_estimate) {
+    ReferenceRecord rec;
+    rec.source = FoodSource::off;
+    rec.id = "8901234567890";
+    rec.name = "Biscuit";
+    rec.per_100g = true;
+    rec.values = macros(450, 6, 70, 16);
+
+    FoodRef ref;
+    ref.source = FoodSource::off;
+    ref.id = rec.id;
+    ref.servings = 1;
+
+    ProvenanceInput in;
+    in.values = rec.values;
+    in.ref = ref;
+    in.record = &rec;
+    auto out = resolve_nutrient_sources(in);
+    CHECK(out.sources.calories.has_value());
+    CHECK(out.sources.calories->source == NutrientSource::estimate);
+}
+
 TEST(catalog_miss_still_writes_estimates) {
     ProvenanceInput in;
     in.values = macros(200, 10, 20, 5);

@@ -84,6 +84,27 @@ TEST(saved_meal_servings_then_item_amounts_then_leave_out) {
     CHECK_NEAR(*out.totals.calories, 120, 0.5);
 }
 
+TEST(repeated_leave_out_does_not_count_as_two_items) {
+    MealItem roti;
+    roti.position = 1;
+    roti.name = "roti";
+    roti.amount = 40;
+    roti.unit = "g";
+    roti.nutrients = macros(120, 4, 22, 2);
+    MealItem dal;
+    dal.position = 2;
+    dal.name = "dal";
+    dal.amount = 150;
+    dal.unit = "g";
+    dal.nutrients = macros(180, 10, 20, 4);
+
+    SavedMealScale scale;
+    scale.leave_out = {"roti", "roti"};
+    auto out = scale_saved_meal({roti, dal}, macros(300, 14, 42, 6), scale);
+    CHECK_EQ(out.items.size(), 1u);
+    CHECK_EQ(out.items[0].name, "dal");
+}
+
 TEST(oversized_numeric_item_ref_is_refused) {
     MealItem roti;
     roti.position = 1;

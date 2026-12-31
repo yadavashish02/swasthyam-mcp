@@ -4,6 +4,7 @@
 #include "swasthyam/foods.hpp"
 
 #include <cmath>
+#include <optional>
 
 namespace swasthyam {
 namespace {
@@ -18,17 +19,16 @@ bool digits_only(std::string_view s) {
     return true;
 }
 
-double basis_factor(const FoodRef& ref, const ReferenceRecord& record) {
+std::optional<double> basis_factor(const FoodRef& ref, const ReferenceRecord& record) {
     if (record.per_100g) {
         if (ref.servings.has_value()) {
             if (record.serving_is_100g) return *ref.servings;
-            invalid("record is stored per 100 g; give amount_g");
+            return std::nullopt;
         }
-        if (!ref.amount_g.has_value()) invalid("record is stored per 100 g; give amount_g");
+        if (!ref.amount_g.has_value()) return std::nullopt;
         return *ref.amount_g / 100.0;
     }
-    if (ref.amount_g.has_value()) invalid("record is stored per serving; give servings");
-    if (!ref.servings.has_value()) invalid("record is stored per serving; give servings");
+    if (ref.amount_g.has_value() || !ref.servings.has_value()) return std::nullopt;
     return *ref.servings;
 }
 
@@ -103,12 +103,14 @@ ProvenanceResult resolve_nutrient_sources(const ProvenanceInput& input) {
         if (parsed && input.record != nullptr) {
             const Nutrient& per = nutrient_field(input.record->values, key);
             if (per.has_value() && !(key == NutrientKey::added_sugar_g && input.record->added_sugar_estimated)) {
-                double factor = basis_factor(*parsed, *input.record);
-                double expected = *per * factor;
-                if (std::fabs(*logged - expected) <= tolerance_for(nutrient_key_name(key), expected)) {
-                    verified = true;
-                    tag.source = food_source_as_nutrient(input.record->source);
-                    tag.ref = parsed->id;
+                auto factor = basis_factor(*parsed, *input.record);
+                if (factor.has_value()) {
+                    double expected = *per * *factor;
+                    if (std::fabs(*logged - expected) <= tolerance_for(nutrient_key_name(key), expected)) {
+                        verified = true;
+                        tag.source = food_source_as_nutrient(input.record->source);
+                        tag.ref = parsed->id;
+                    }
                 }
             }
         }

@@ -477,6 +477,7 @@ Result<SavedMeal> Engine::save_meal(const UserId& user_id, std::string_view name
         }
         for (const auto& s : impl_->saved[user_id]) {
             if (ascii_lower(s.name) == ascii_lower(n)) fail(ErrorCode::conflict, "saved meal name exists");
+            if (s.id == n) fail(ErrorCode::conflict, "saved meal name exists");
         }
         auto built = build_meal_body(req, impl_->catalog, user_id);
         SavedMeal saved;
@@ -507,7 +508,15 @@ Result<Meal> Engine::log_saved_meal(const UserId& user_id, std::string_view name
         const SavedMeal* found = nullptr;
         std::string q = ascii_lower(normalize_name(name));
         for (const auto& s : impl_->saved[user_id]) {
-            if (ascii_lower(s.name) == q || s.id == name) found = &s;
+            if (s.id == name) {
+                found = &s;
+                break;
+            }
+        }
+        if (!found) {
+            for (const auto& s : impl_->saved[user_id]) {
+                if (ascii_lower(s.name) == q) found = &s;
+            }
         }
         if (!found) fail(ErrorCode::not_found, "saved meal not found");
         SavedMealScale scale;
@@ -545,6 +554,7 @@ Result<SavedMeal> Engine::update_saved_meal(const UserId& user_id, const Id& id,
             if (s.id != id && ascii_lower(s.name) == ascii_lower(n)) {
                 fail(ErrorCode::conflict, "saved meal name exists");
             }
+            if (s.id != id && s.id == n) fail(ErrorCode::conflict, "saved meal name exists");
         }
         auto built = build_meal_body(req, impl_->catalog, user_id);
         it->name = n;

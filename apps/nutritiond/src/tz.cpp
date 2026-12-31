@@ -647,15 +647,20 @@ WallClock zoned_wall_clock_to_utc(int year, int month, int day, int hour, int mi
     std::int64_t want = civil_as_utc_seconds(year, month, day, hour, minute, second);
     std::int64_t c1 = want - (wall_as_utc_seconds(want, zone) - want);
     std::int64_t c2 = want - (wall_as_utc_seconds(c1, zone) - c1);
-    std::vector<std::int64_t> candidates;
-    if (c1 == c2) candidates.push_back(c1);
-    else {
-        candidates.push_back(c1);
-        candidates.push_back(c2);
-    }
     std::vector<std::int64_t> valid;
-    for (auto c : candidates) {
-        if (wall_as_utc_seconds(c, zone) == want) valid.push_back(c);
+    auto consider = [&](std::int64_t candidate) {
+        if (wall_as_utc_seconds(candidate, zone) != want) return;
+        if (std::find(valid.begin(), valid.end(), candidate) == valid.end()) valid.push_back(candidate);
+    };
+    consider(c1);
+    consider(c2);
+    // A fall-back hour can share one probe result for both offsets. Check every
+    // offset the zone actually uses so the second instant is not dropped.
+    auto consider_offset = [&](std::int32_t offset) { consider(want - offset); };
+    for (const auto& type : zone.types) consider_offset(type.gmtoff);
+    if (zone.posix.ok) {
+        consider_offset(zone.posix.std_off);
+        if (zone.posix.has_dst) consider_offset(zone.posix.dst_off);
     }
     WallClock out;
     if (valid.empty()) {

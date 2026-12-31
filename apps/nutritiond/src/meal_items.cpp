@@ -3,6 +3,7 @@
 #include "internal.hpp"
 #include "swasthyam/nutrients.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <system_error>
@@ -150,7 +151,8 @@ ValidatedItems scale_saved_meal(const std::vector<MealItem>& items, const Nutrie
 
     std::vector<int> leave;
     for (const auto& name : scale.leave_out) {
-        leave.push_back(find_item(scaled, name).position);
+        int pos = find_item(scaled, name).position;
+        if (std::find(leave.begin(), leave.end(), pos) == leave.end()) leave.push_back(pos);
     }
     if (!leave.empty() && leave.size() >= scaled.size()) invalid("leave_out cannot remove every item");
 

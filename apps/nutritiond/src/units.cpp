@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 namespace swasthyam {
 namespace {
@@ -35,6 +36,18 @@ Range length_range(BodyKind kind) {
 
 double round1(double v) { return std::round(v * 10.0) / 10.0; }
 
+int stored_count(double value, const char* outside_range) {
+    if (value < static_cast<double>(std::numeric_limits<long>::min()) ||
+        value > static_cast<double>(std::numeric_limits<long>::max())) {
+        invalid(outside_range);
+    }
+    long rounded = std::lround(value);
+    if (rounded < std::numeric_limits<int>::min() || rounded > std::numeric_limits<int>::max()) {
+        invalid(outside_range);
+    }
+    return static_cast<int>(rounded);
+}
+
 std::string format_one_decimal(double v, const char* unit) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.1f %s", v, unit);
@@ -53,7 +66,7 @@ std::string format_one_decimal(double v, const char* unit) {
 int to_grams(double value, WeightUnit unit) {
     if (!finite_number(value)) invalid("invalid weight value");
     double grams = unit == WeightUnit::kg ? value * kGramsPerKg : value * kGramsPerLb;
-    return static_cast<int>(std::lround(grams));
+    return stored_count(grams, "weight is outside the plausible range");
 }
 
 double from_grams(int grams, WeightUnit unit) {
@@ -78,7 +91,7 @@ WeightUnit pick_write_unit(std::optional<WeightUnit> explicit_unit,
 int to_millimetres(double value, LengthUnit unit) {
     if (!finite_number(value)) invalid("invalid length value");
     double mm = unit == LengthUnit::cm ? value * kMmPerCm : value * kMmPerIn;
-    return static_cast<int>(std::lround(mm));
+    return stored_count(mm, "length is outside the plausible range");
 }
 
 double from_millimetres(int mm, LengthUnit unit) {
