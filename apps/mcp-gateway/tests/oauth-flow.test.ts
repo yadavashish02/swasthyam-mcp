@@ -95,7 +95,10 @@ describe("OAuth flow", () => {
       headers: {},
     });
     assert.equal(missing.status, 302);
-    assert.match(header(missing.headers, "location") ?? "", /error=invalid_request/);
+    const missingRedirect = new URL(header(missing.headers, "location") ?? "", BASE);
+    assert.equal(missingRedirect.origin + missingRedirect.pathname, CALLBACK);
+    assert.equal(missingRedirect.searchParams.get("error"), "invalid_request");
+    assert.equal(missingRedirect.searchParams.get("code"), null);
 
     const plain = await app.handle({
       method: "GET",
@@ -103,13 +106,17 @@ describe("OAuth flow", () => {
       headers: {},
     });
     assert.equal(plain.status, 302);
-    assert.match(header(plain.headers, "location") ?? "", /error=invalid_request/);
+    const plainRedirect = new URL(header(plain.headers, "location") ?? "", BASE);
+    assert.equal(plainRedirect.origin + plainRedirect.pathname, CALLBACK);
+    assert.equal(plainRedirect.searchParams.get("error"), "invalid_request");
+    assert.equal(plainRedirect.searchParams.get("code"), null);
 
     const foreign = await app.handle({
       method: "GET",
       url: authorizeUrl(clientId, { redirect_uri: "https://evil.example/cb" }),
       headers: {},
     });
+    assert.notEqual(foreign.status, 200);
     const foreignLocation = header(foreign.headers, "location");
     if (foreignLocation) {
       const redirected = new URL(foreignLocation, BASE);
@@ -199,19 +206,22 @@ describe("OAuth flow", () => {
         action: "approve",
       }).toString(),
     });
-    const code = new URL(header(approve.headers, "location") ?? "").searchParams.get("code");
+    const code = new URL(header(approve.headers, "location") ?? "", BASE).searchParams.get("code");
+    assert.ok(code);
+    const hashesBefore = app.stored().accessTokenHashes.length;
     const token = await app.handle({
       method: "POST",
       url: `${BASE}/token`,
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         grant_type: "authorization_code",
-        code: code ?? "",
+        code: code!,
         redirect_uri: CALLBACK,
         client_id: clientId,
         code_verifier: "b".repeat(43),
       }).toString(),
     });
     assert.notEqual(token.status, 200);
+    assert.equal(app.stored().accessTokenHashes.length, hashesBefore);
   });
 });
