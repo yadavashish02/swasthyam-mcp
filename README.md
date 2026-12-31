@@ -4,15 +4,17 @@ An open-source remote MCP server for nutrition tracking, with Indian food data s
 
 Talk to Claude, ChatGPT, or another MCP client to log meals, look up foods, and review history. The planned stack is TypeScript for the MCP layer and SDK, C++ for the backend, and Postgres — starting on Supabase, later replaceable with self-hosted Postgres.
 
-The C++ backend test harness is in place. Product implementation has not started yet: the tests currently fail against stubs, and they are the contract the backend should satisfy.
+The C++ and TypeScript test harnesses are in place. Product implementation has not started yet: the tests currently fail against stubs, and they are the contract the apps should satisfy.
 
-## C++ tests
+## Tests
 
 ```bash
 make test
 ```
 
-That builds and runs `apps/nutritiond` with the system C++ compiler. The suite covers timezone day bounds, units, nutrient scaling, Indian household portions, provenance, catalog search, meals, saved and planned meals, water, weight, body measurements, sleep, activity, goals, insights, import, export, and account deletion.
+C++ (`apps/nutritiond`) covers timezone day bounds, units, nutrient scaling, Indian household portions, provenance, catalog search, meals, saved and planned meals, water, weight, body measurements, sleep, activity, goals, insights, import, export, and account deletion.
+
+TypeScript (`apps/mcp-gateway`) covers tool groups, input schemas, OAuth redirects and PKCE, the authorize/token flow, token hashing, discovery metadata, internal identity, tool-to-backend calls, and MCP gateway auth. Install once with `npm install --prefix apps/mcp-gateway`.
 
 ## Planned architecture
 
