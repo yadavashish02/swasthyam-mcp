@@ -113,7 +113,8 @@ ValidatedItems validate_items(const std::vector<MealItemInput>& items, const Val
         item.amount = items[i].amount;
         if (items[i].unit) {
             std::string unit = normalize_name(*items[i].unit);
-            if (!unit.empty() && unit.size() <= 20) item.unit = unit;
+            if (unit.size() > 20) invalid("item unit must be at most 20 characters");
+            if (!unit.empty()) item.unit = unit;
         }
         item.nutrients = items[i].nutrients;
         out.items.push_back(item);
@@ -130,6 +131,9 @@ ValidatedItems scale_saved_meal(const std::vector<MealItem>& items, const Nutrie
         invalid("servings must be above 0 and at most 20");
     }
     if (items.empty()) {
+        if (!scale.leave_out.empty() || !scale.item_amounts.empty()) {
+            invalid("item reference did not match exactly one item");
+        }
         ValidatedItems out;
         out.totals = scale_nutrients(totals, scale.servings);
         assert_meal_totals(out.totals);

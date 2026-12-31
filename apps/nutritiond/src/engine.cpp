@@ -854,9 +854,16 @@ Result<WeightEntry> Engine::update_weight(const UserId& user_id, const Id& id, d
         WeightUnit u = pick_write_unit(unit, profile.weight_unit);
         int grams = to_grams(value, u);
         if (!is_plausible_weight_grams(grams)) invalid("weight is outside the plausible range");
+        std::string key = fnv_hex(user_id + "|" + std::to_string(grams) + "|" + it->logged_at);
+        for (const auto& row : rows) {
+            if (row.id != it->id && row.idempotency_key == key) {
+                fail(ErrorCode::conflict, "weight already logged for this value and time");
+            }
+        }
         it->weight_g = grams;
         it->value_entered = value;
         it->entered_unit = u;
+        it->idempotency_key = key;
         return Result<WeightEntry>::success(*it);
     });
 }
