@@ -1,5 +1,3 @@
-import { notImplemented } from "./errors.js";
-
 export const TOOL_GROUP_NAMES = [
   "meals",
   "import",
@@ -96,15 +94,50 @@ export type ParsedToolGroups =
   | { ok: true; groups: ToolGroup[] | null }
   | { ok: false; error: string };
 
-// null groups means the full /mcp list. Unknown or empty selection is refused.
-export function parseToolGroups(_raw: string | null | undefined): ParsedToolGroups {
-  return notImplemented("parseToolGroups");
+const KNOWN_GROUPS: ReadonlySet<string> = new Set(TOOL_GROUP_NAMES);
+
+function availableGroupsMessage(): string {
+  return `Available groups: ${TOOL_GROUP_NAMES.join(", ")}. Without the tools parameter every tool is available.`;
 }
 
-export function toolsForSelection(_groups: ToolGroup[] | null): string[] {
-  return notImplemented("toolsForSelection");
+// null groups means the full /mcp list. Unknown or empty selection is refused.
+export function parseToolGroups(raw: string | null | undefined): ParsedToolGroups {
+  if (raw === null || raw === undefined) return { ok: true, groups: null };
+
+  const names = new Set(
+    raw
+      .split(/[\s,]+/)
+      .filter((v) => v.length > 0)
+      .map((v) => v.toLowerCase()),
+  );
+  const unknown = [...names].filter((n) => !KNOWN_GROUPS.has(n));
+  if (unknown.length > 0) {
+    const echoed = unknown
+      .slice(0, 5)
+      .map((n) => JSON.stringify(n.slice(0, 40)))
+      .join(", ");
+    return {
+      ok: false,
+      error: `Unknown tool group in the URL's tools parameter: ${echoed}. ${availableGroupsMessage()}`,
+    };
+  }
+  if (names.size === 0) {
+    return {
+      ok: false,
+      error: `The URL's tools parameter names no tool group. ${availableGroupsMessage()}`,
+    };
+  }
+  return {
+    ok: true,
+    groups: TOOL_GROUP_NAMES.filter((g) => names.has(g)),
+  };
 }
 
 export function allV1Tools(): string[] {
-  return notImplemented("allV1Tools");
+  return [...CORE_TOOLS, ...TOOL_GROUP_NAMES.flatMap((g) => [...TOOL_GROUPS[g].tools])];
+}
+
+export function toolsForSelection(groups: ToolGroup[] | null): string[] {
+  if (groups === null) return allV1Tools();
+  return [...CORE_TOOLS, ...groups.flatMap((g) => [...TOOL_GROUPS[g].tools])];
 }

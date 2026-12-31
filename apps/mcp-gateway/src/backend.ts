@@ -1,7 +1,8 @@
-import { notImplemented } from "./errors.js";
-
-export function backendHeaders(_userId: string, _secret: string): Record<string, string> {
-  return notImplemented("backendHeaders");
+export function backendHeaders(userId: string, secret: string): Record<string, string> {
+  return {
+    "X-User-Id": userId,
+    "X-Internal-Secret": secret,
+  };
 }
 
 export type BackendCall = {
@@ -19,7 +20,35 @@ export class NutritiondClient {
     readonly _fetch: typeof fetch = fetch,
   ) {}
 
-  call(_userId: string, _method: string, _path: string, _body?: unknown): Promise<unknown> {
-    return notImplemented("NutritiondClient.call");
+  async call(userId: string, method: string, path: string, body?: unknown): Promise<unknown> {
+    const base = this._baseUrl.endsWith("/") ? this._baseUrl : `${this._baseUrl}/`;
+    const url = new URL(path, base);
+    const headers: Record<string, string> = {
+      ...backendHeaders(userId, this._secret),
+      Accept: "application/json",
+    };
+    const init: RequestInit = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    const response = await this._fetch(url.toString(), init);
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        parsed = text;
+      }
+    }
+    if (!response.ok) {
+      const message =
+        parsed && typeof parsed === "object" && parsed !== null && "error" in parsed
+          ? String((parsed as { error: unknown }).error)
+          : `nutritiond ${method} ${path} failed with ${response.status}`;
+      throw new Error(message);
+    }
+    return parsed;
   }
 }
