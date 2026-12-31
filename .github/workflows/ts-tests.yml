@@ -1,0 +1,28 @@
+name: TypeScript tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ts-tests:
+    name: TypeScript tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install gateway dependencies
+        run: npm ci --prefix apps/mcp-gateway
+
+      - name: Run TypeScript tests
+        run: make test-ts
