@@ -3,7 +3,9 @@
 #include "internal.hpp"
 #include "swasthyam/nutrients.hpp"
 
+#include <charconv>
 #include <cmath>
+#include <system_error>
 
 namespace swasthyam {
 namespace {
@@ -26,7 +28,11 @@ MealItem find_item(const std::vector<MealItem>& items, std::string_view ref) {
         if (c < '0' || c > '9') by_pos = false;
     }
     if (by_pos) {
-        int pos = std::stoi(q);
+        int pos = 0;
+        auto parsed = std::from_chars(q.data(), q.data() + q.size(), pos);
+        if (parsed.ec != std::errc() || parsed.ptr != q.data() + q.size()) {
+            invalid("item reference did not match exactly one item");
+        }
         for (const auto& item : items) {
             if (item.position == pos) matches.push_back(&item);
         }

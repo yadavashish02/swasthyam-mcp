@@ -8,6 +8,8 @@
 #include "swasthyam/units.hpp"
 
 #include <algorithm>
+#include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <unordered_map>
@@ -91,8 +93,33 @@ std::string fnv_hex(std::string_view s) {
 std::string nutrient_token(const Nutrient& n) {
     if (!n) return "";
     std::ostringstream os;
-    os << *n;
+    os << std::setprecision(std::numeric_limits<double>::max_digits10) << *n;
     return os.str();
+}
+
+std::string meal_type_token(const std::optional<MealType>& type) {
+    if (!type) return "";
+    switch (*type) {
+        case MealType::breakfast: return "breakfast";
+        case MealType::second_breakfast: return "second_breakfast";
+        case MealType::lunch: return "lunch";
+        case MealType::afternoon_snack: return "afternoon_snack";
+        case MealType::dinner: return "dinner";
+        case MealType::supper: return "supper";
+        case MealType::pre_workout: return "pre_workout";
+        case MealType::post_workout: return "post_workout";
+        case MealType::snack: return "snack";
+    }
+    return "";
+}
+
+std::string nutrients_basis(const Nutrients& n) {
+    std::string out;
+    for (NutrientKey key : kNutrientKeys) {
+        out += "|";
+        out += nutrient_token(nutrient_field(n, key));
+    }
+    return out;
 }
 
 const CatalogFood* find_food(const std::vector<CatalogFood>& catalog, std::string_view id,
@@ -304,7 +331,7 @@ Result<CurrentTime> Engine::current_time(const UserId& user_id) {
 Result<Meal> Engine::log_meal(const UserId& user_id, const LogMealRequest& req) {
     return guarded([&] {
         auto profile = unwrap(ensure_profile(user_id));
-        if (req.idempotency_key) {
+        if (req.idempotency_key && !req.idempotency_key->empty()) {
             for (const auto& meal : impl_->meals[user_id]) {
                 if (meal.idempotency_key == *req.idempotency_key) return Result<Meal>::success(meal);
             }
@@ -320,7 +347,8 @@ Result<Meal> Engine::log_meal(const UserId& user_id, const LogMealRequest& req) 
         meal.nutrients = built.nutrients;
         meal.sources = built.sources;
         meal.items = built.items;
-        meal.idempotency_key = req.idempotency_key.value_or("");
+        meal.idempotency_key =
+            (req.idempotency_key && !req.idempotency_key->empty()) ? *req.idempotency_key : "";
         impl_->meals[user_id].push_back(meal);
         return Result<Meal>::success(meal);
     });
@@ -332,28 +360,30 @@ Result<Meal> Engine::update_meal(const UserId& user_id, const UpdateMealRequest&
         auto& rows = impl_->meals[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const Meal& m) { return m.id == req.meal_id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "meal not found");
-        if (req.logged_at) it->logged_at = resolve_manual_time(req.logged_at, profile, *impl_->clock);
-        if (req.meal_type) it->meal_type = req.meal_type;
-        if (req.description) it->description = *req.description;
-        if (req.notes) it->notes = req.notes;
+        Meal next = *it;
+        if (req.logged_at) next.logged_at = resolve_manual_time(req.logged_at, profile, *impl_->clock);
+        if (req.meal_type) next.meal_type = req.meal_type;
+        if (req.description) next.description = *req.description;
+        if (req.notes) next.notes = req.notes;
         if (req.items) {
             if (req.totals && totals_sent(*req.totals)) invalid("items and meal totals cannot be sent together");
             LogMealRequest body;
             body.items = *req.items;
             body.added_sugar_required = req.added_sugar_required;
             auto built = build_meal_body(body, impl_->catalog, user_id);
-            it->items = built.items;
-            it->nutrients = built.nutrients;
-            it->sources = built.sources;
+            next.items = built.items;
+            next.nutrients = built.nutrients;
+            next.sources = built.sources;
         } else if (req.totals) {
-            if (!it->items.empty()) invalid("totals-only update is refused when the meal has items");
+            if (!next.items.empty()) invalid("totals-only update is refused when the meal has items");
             LogMealRequest body;
             body.totals = *req.totals;
             body.added_sugar_required = req.added_sugar_required;
             auto built = build_meal_body(body, impl_->catalog, user_id);
-            it->nutrients = built.nutrients;
-            it->sources = built.sources;
+            next.nutrients = built.nutrients;
+            next.sources = built.sources;
         }
+        *it = std::move(next);
         return Result<Meal>::success(*it);
     });
 }
@@ -491,14 +521,9 @@ Result<Meal> Engine::log_saved_meal(const UserId& user_id, std::string_view name
         meal.meal_type = found->meal_type;
         meal.description = found->name;
         meal.saved_meal_id = found->id;
-        if (found->items.empty()) {
-            meal.nutrients = scale_nutrients(found->nutrients, servings);
-            assert_meal_totals(meal.nutrients);
-        } else {
-            auto scaled = scale_saved_meal(found->items, found->nutrients, scale);
-            meal.items = scaled.items;
-            meal.nutrients = scaled.totals;
-        }
+        auto scaled = scale_saved_meal(found->items, found->nutrients, scale);
+        meal.items = scaled.items;
+        meal.nutrients = scaled.totals;
         meal.sources = sources_for(meal.nutrients, std::nullopt, {}, impl_->catalog, user_id);
         impl_->meals[user_id].push_back(meal);
         return Result<Meal>::success(meal);
@@ -1167,10 +1192,7 @@ Result<ImportResult> Engine::bulk_import_meals(const UserId& user_id, const std:
                     basis = "src:" + *in.source_id;
                 } else {
                     basis = fnv_hex(user_id + "|" + in.description + "|" + parsed.instant_utc + "|" +
-                                    nutrient_token(in.nutrients.calories) + "|" +
-                                    nutrient_token(in.nutrients.protein_g) + "|" +
-                                    nutrient_token(in.nutrients.carbs_g) + "|" +
-                                    nutrient_token(in.nutrients.fat_g));
+                                    meal_type_token(in.meal_type) + nutrients_basis(in.nutrients));
                 }
                 int ordinal = ordinals[basis]++;
                 std::string key = "import:" + basis + ":" + std::to_string(ordinal);

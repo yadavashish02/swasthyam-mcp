@@ -31,6 +31,8 @@ std::optional<std::string> sleep_entry_error(const SleepInput& input, std::strin
     if (input.asleep_minutes < kAsleepMinutesMin || input.asleep_minutes > kAsleepMinutesMax) {
         return "asleep_minutes is out of range";
     }
+    auto parsed_date = parse_logged_at(std::string(sleep_date), tz);
+    if (!parsed_date.ok || !parsed_date.value.from_bare_date) return "sleep date is invalid";
     std::string today = date_in_tz(format_utc_iso(now_ms), tz);
     if (sleep_date > today) return "sleep date is in the future";
 

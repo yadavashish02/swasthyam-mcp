@@ -379,7 +379,7 @@ bool valid_tz_name(std::string_view tz) {
     return true;
 }
 
-const Zone& load_zone(std::string_view tz) {
+Zone load_zone(std::string_view tz) {
     static std::mutex mu;
     static std::unordered_map<std::string, Zone> cache;
     std::string key(tz);
@@ -601,14 +601,14 @@ bool validate_tz(std::string_view tz) {
 }
 
 std::string date_in_tz(std::string_view instant_utc, std::string_view tz) {
-    const Zone& zone = load_zone(tz);
+    Zone zone = load_zone(tz);
     InstantMs ms = require_instant(instant_utc);
     Civil c = local_civil_at(ms / 1000, zone);
     return format_date(c.year, c.month, c.day);
 }
 
 std::string format_local_datetime(std::string_view instant_utc, std::string_view tz) {
-    const Zone& zone = load_zone(tz);
+    Zone zone = load_zone(tz);
     InstantMs ms = require_instant(instant_utc);
     Civil c = local_civil_at(ms / 1000, zone);
     char buf[32];
@@ -618,20 +618,20 @@ std::string format_local_datetime(std::string_view instant_utc, std::string_view
 }
 
 std::string weekday_in_tz(std::string_view instant_utc, std::string_view tz) {
-    const Zone& zone = load_zone(tz);
+    Zone zone = load_zone(tz);
     InstantMs ms = require_instant(instant_utc);
     Civil c = local_civil_at(ms / 1000, zone);
     return kWeekdays[weekday_sun0(c.year, c.month, c.day)];
 }
 
 int hour_in_tz(std::string_view instant_utc, std::string_view tz) {
-    const Zone& zone = load_zone(tz);
+    Zone zone = load_zone(tz);
     InstantMs ms = require_instant(instant_utc);
     return local_civil_at(ms / 1000, zone).hour;
 }
 
 int dow_in_tz(std::string_view instant_utc, std::string_view tz) {
-    const Zone& zone = load_zone(tz);
+    Zone zone = load_zone(tz);
     InstantMs ms = require_instant(instant_utc);
     Civil c = local_civil_at(ms / 1000, zone);
     return weekday_sun0(c.year, c.month, c.day);
@@ -643,7 +643,7 @@ WallClock zoned_wall_clock_to_utc(int year, int month, int day, int hour, int mi
         second < 0 || second > 59) {
         invalid("invalid wall clock");
     }
-    const Zone& zone = load_zone(tz);
+    Zone zone = load_zone(tz);
     std::int64_t want = civil_as_utc_seconds(year, month, day, hour, minute, second);
     std::int64_t c1 = want - (wall_as_utc_seconds(want, zone) - want);
     std::int64_t c2 = want - (wall_as_utc_seconds(c1, zone) - c1);
@@ -723,6 +723,7 @@ ParseLoggedAtResult parse_logged_at(std::optional<std::string_view> raw, std::st
         value.local_date.reset();
     } else if (match_local(text, y, m, d, hh, mi, se)) {
         auto wall = zoned_wall_clock_to_utc(y, m, d, hh, mi, se, tz);
+        if (wall.gap) return fail_parse(LoggedAtFailure::local_time_does_not_exist);
         value.instant_utc = wall.instant_utc;
         value.from_bare_date = false;
         value.used_profile_timezone = true;
