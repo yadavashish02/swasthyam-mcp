@@ -10,7 +10,7 @@ TEST(weight_kg_and_lb_round_trip) {
     CHECK_EQ(to_grams(1, WeightUnit::lb), 454);
     CHECK_EQ(to_grams(165, WeightUnit::lb), 74843);
     CHECK_NEAR(from_grams(75500, WeightUnit::kg), 75.5, 0.001);
-    CHECK_NEAR(from_grams(74843, WeightUnit::kg), 74.8, 0.001);
+    CHECK_NEAR(from_grams(74843, WeightUnit::kg), 74.843, 0.001);
     CHECK_EQ(format_weight(75500, WeightUnit::kg), "75.5 kg");
 }
 

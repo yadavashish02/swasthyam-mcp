@@ -56,7 +56,7 @@ struct TestRegister {
     do {                                                                                     \
         const double _a = static_cast<double>(a);                                            \
         const double _b = static_cast<double>(b);                                            \
-        if (std::fabs(_a - _b) > (eps)) {                                                    \
+        if (!(std::fabs(_a - _b) <= (eps))) {                                                \
             std::ostringstream _os;                                                          \
             _os << "CHECK_NEAR failed: " << #a << " ~= " << #b << " (" << _a << " vs " << _b \
                 << ")";                                                                      \
@@ -99,16 +99,18 @@ struct TestRegister {
 
 #define REQUIRE_OK(result)                                                                   \
     do {                                                                                     \
-        if (!(result).ok()) {                                                                \
+        auto&& _result = (result);                                                           \
+        if (!_result.ok()) {                                                                 \
             throw CheckFail{__FILE__, __LINE__,                                              \
                             std::string("expected ok: ") + #result + " (" +                  \
-                                (result).error().message() + ")"};                           \
+                                _result.error().message() + ")"};                            \
         }                                                                                    \
     } while (0)
 
 #define REQUIRE_ERR(result, expected_code)                                                   \
     do {                                                                                     \
-        if ((result).ok() || (result).error().code() != (expected_code)) {                   \
+        auto&& _result = (result);                                                           \
+        if (_result.ok() || _result.error().code() != (expected_code)) {                     \
             throw CheckFail{__FILE__, __LINE__,                                              \
                             std::string("expected error ") + #expected_code + " from " +     \
                                 #result};                                                    \

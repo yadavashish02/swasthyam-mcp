@@ -52,10 +52,25 @@ public:
     bool ok() const noexcept { return ok_; }
     explicit operator bool() const noexcept { return ok_; }
 
-    const T& value() const { return value_; }
-    T& value() { return value_; }
+    const T& value() const {
+        if (!ok_) {
+            throw std::logic_error("Result::value() called on failure");
+        }
+        return value_;
+    }
+    T& value() {
+        if (!ok_) {
+            throw std::logic_error("Result::value() called on failure");
+        }
+        return value_;
+    }
 
-    const Error& error() const { return error_; }
+    const Error& error() const {
+        if (ok_) {
+            throw std::logic_error("Result::error() called on success");
+        }
+        return error_;
+    }
 
 private:
     bool ok_ = false;
@@ -85,7 +100,12 @@ public:
 
     bool ok() const noexcept { return ok_; }
     explicit operator bool() const noexcept { return ok_; }
-    const Error& error() const { return error_; }
+    const Error& error() const {
+        if (ok_) {
+            throw std::logic_error("Result::error() called on success");
+        }
+        return error_;
+    }
 
 private:
     bool ok_ = false;
