@@ -27,6 +27,11 @@ TEST(goals_progress_and_history_for_a_past_day) {
     auto today = engine.get_goal_progress("user-a", std::nullopt);
     REQUIRE_OK(today);
     CHECK_NEAR(*today.value().goals.daily_calories, 1800, 0.001);
+
+    REQUIRE_OK(engine.set_timezone("user-a", "America/Los_Angeles"));
+    auto past_after_zone = engine.get_goal_progress("user-a", std::string("2026-03-14"));
+    REQUIRE_OK(past_after_zone);
+    CHECK_NEAR(*past_after_zone.value().goals.daily_calories, 2000, 0.001);
 }
 
 TEST(activity_credit_is_reported_beside_the_unchanged_goal) {

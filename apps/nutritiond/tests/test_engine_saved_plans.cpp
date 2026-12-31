@@ -43,6 +43,39 @@ TEST(log_saved_meal_copies_and_later_edits_do_not_rewrite_history) {
     CHECK_NEAR(*still.value().nutrients.calories, 300, 0.5);
 }
 
+TEST(scaled_saved_meal_retags_changed_item_nutrients_as_estimate) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    auto atta = food("ifct-atta", FoodSource::ifct, "Wheat flour, atta", {"atta"},
+                     macros(341, 12.1, 69.4, 1.7));
+    REQUIRE_OK(engine.seed_catalog({atta}));
+
+    auto req = meal_req("atta roti", macros(136.4, 4.84, 27.76, 0.68));
+    MealItemInput roti = item("roti", 136.4, 4.84, 27.76, 0.68);
+    roti.amount = 40;
+    roti.unit = "g";
+    FoodRef ref;
+    ref.source = FoodSource::ifct;
+    ref.id = "ifct-atta";
+    ref.amount_g = 40;
+    roti.food_ref = ref;
+    req.items = {roti};
+    req.totals = {};
+    auto saved = engine.save_meal("user-a", "Atta roti", req);
+    REQUIRE_OK(saved);
+    CHECK(saved.value().items[0].sources.calories.has_value());
+    CHECK(saved.value().items[0].sources.calories->source == NutrientSource::ifct);
+
+    auto same = engine.log_saved_meal("user-a", "Atta roti", 1, {}, {}, std::nullopt);
+    REQUIRE_OK(same);
+    CHECK(same.value().items[0].sources.calories->source == NutrientSource::ifct);
+
+    auto scaled = engine.log_saved_meal("user-a", "Atta roti", 2, {}, {}, std::nullopt);
+    REQUIRE_OK(scaled);
+    CHECK(scaled.value().items[0].sources.calories.has_value());
+    CHECK(scaled.value().items[0].sources.calories->source == NutrientSource::estimate);
+}
+
 TEST(totals_only_saved_meal_refuses_servings_outside_the_limit) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);

@@ -1,6 +1,7 @@
 #include "swasthyam/engine.hpp"
 
 #include "internal.hpp"
+#include "swasthyam/foods.hpp"
 #include "swasthyam/meal_items.hpp"
 #include "swasthyam/nutrients.hpp"
 #include "swasthyam/provenance.hpp"
@@ -131,6 +132,27 @@ const CatalogFood* find_food(const std::vector<CatalogFood>& catalog, std::strin
     return nullptr;
 }
 
+const CatalogFood* find_food_for_ref(const std::vector<CatalogFood>& catalog, const FoodRef& ref,
+                                     const UserId& user_id) {
+    if (ref.source == FoodSource::off) {
+        std::string digits = normalize_barcode(ref.id);
+        if (digits.empty()) return nullptr;
+        for (const auto& f : catalog) {
+            if (f.source == FoodSource::user && f.owner_id && *f.owner_id != user_id) continue;
+            if (f.barcode && normalize_barcode(*f.barcode) == digits) return &f;
+            if (f.id == ref.id || f.source_id == ref.id) return &f;
+        }
+        return nullptr;
+    }
+    if (ref.source == FoodSource::usda) {
+        for (const auto& f : catalog) {
+            if (f.source == FoodSource::usda && (f.id == ref.id || f.source_id == ref.id)) return &f;
+        }
+        return nullptr;
+    }
+    return find_food(catalog, ref.id, user_id);
+}
+
 ReferenceRecord record_from_food(const CatalogFood& food) {
     ReferenceRecord rec;
     rec.source = food.source;
@@ -150,10 +172,7 @@ NutrientSources sources_for(const Nutrients& values, const std::optional<FoodRef
     ReferenceRecord rec;
     if (ref) {
         in.ref = parse_food_ref(*ref);
-        const CatalogFood* food = find_food(catalog, ref->id, user_id);
-        if (!food && ref->source == FoodSource::usda) {
-            food = find_food(catalog, ref->id, user_id);
-        }
+        const CatalogFood* food = find_food_for_ref(catalog, *ref, user_id);
         if (food) {
             rec = record_from_food(*food);
             in.record = &rec;
@@ -213,7 +232,7 @@ std::string resolve_manual_time(const std::optional<std::string>& raw, const Pro
 
 Goals goals_on_date(const std::unordered_map<UserId, std::vector<std::pair<std::string, Goals>>>& history,
                     const std::unordered_map<UserId, Goals>& goals, const UserId& user_id,
-                    std::string_view date, std::string_view tz) {
+                    std::string_view date) {
     auto hit = history.find(user_id);
     if (hit == history.end() || hit->second.empty()) {
         auto g = goals.find(user_id);
@@ -221,7 +240,7 @@ Goals goals_on_date(const std::unordered_map<UserId, std::vector<std::pair<std::
     }
     const Goals* chosen = &hit->second.front().second;
     for (const auto& row : hit->second) {
-        if (date_in_tz(row.first, tz) <= date) chosen = &row.second;
+        if (row.first <= date) chosen = &row.second;
     }
     return *chosen;
 }
@@ -1062,8 +1081,9 @@ Result<void> Engine::delete_sleep(const UserId& user_id, const Id& id) {
 Result<Goals> Engine::set_nutrition_goals(const UserId& user_id, const Goals& goals) {
     return guarded([&] {
         unwrap(ensure_profile(user_id));
+        auto profile = unwrap(ensure_profile(user_id));
         impl_->goals[user_id] = goals;
-        impl_->goal_history[user_id].push_back({now_iso(*impl_->clock), goals});
+        impl_->goal_history[user_id].push_back({today_of(profile, *impl_->clock), goals});
         return Result<Goals>::success(goals);
     });
 }
@@ -1096,7 +1116,7 @@ Result<GoalProgress> Engine::get_goal_progress(const UserId& user_id, std::optio
             if (!p.intake.carbs_g) p.intake.carbs_g = 0;
             if (!p.intake.fat_g) p.intake.fat_g = 0;
         }
-        p.goals = goals_on_date(impl_->goal_history, impl_->goals, user_id, day, profile.timezone);
+        p.goals = goals_on_date(impl_->goal_history, impl_->goals, user_id, day);
         for (const auto& w : water) p.water_ml += w.amount_ml;
         if (!activity.empty()) {
             auto totals = sum_activity(activity);

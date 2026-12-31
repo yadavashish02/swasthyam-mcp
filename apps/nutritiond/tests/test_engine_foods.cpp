@@ -94,6 +94,34 @@ TEST(catalog_serving_ref_logs_the_meal_as_an_estimate) {
     CHECK_EQ(today.value().size(), 2u);
 }
 
+TEST(off_barcode_and_usda_fdc_id_verify_the_logged_meal) {
+    FrozenClock clock{kNoonIstMs};
+    auto engine = make_engine(clock);
+    seed(engine);
+
+    auto maggi = meal_req("maggi", macros(400, 8, 60, 14));
+    FoodRef off_ref;
+    off_ref.source = FoodSource::off;
+    off_ref.id = "8901058852334";
+    off_ref.amount_g = 100;
+    maggi.food_ref = off_ref;
+    auto logged_off = engine.log_meal("user-a", maggi);
+    REQUIRE_OK(logged_off);
+    CHECK(logged_off.value().sources.calories.has_value());
+    CHECK(logged_off.value().sources.calories->source == NutrientSource::off);
+
+    auto rice = meal_req("rice", macros(260, 5.4, 56, 0.6));
+    FoodRef usda_ref;
+    usda_ref.source = FoodSource::usda;
+    usda_ref.id = "168878";
+    usda_ref.amount_g = 200;
+    rice.food_ref = usda_ref;
+    auto logged_rice = engine.log_meal("user-a", rice);
+    REQUIRE_OK(logged_rice);
+    CHECK(logged_rice.value().sources.calories.has_value());
+    CHECK(logged_rice.value().sources.calories->source == NutrientSource::usda);
+}
+
 TEST(verified_food_ref_is_labelled_on_the_logged_meal) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);

@@ -47,6 +47,15 @@ MealItem find_item(const std::vector<MealItem>& items, std::string_view ref) {
     return *matches.front();
 }
 
+void retag_estimates(MealItem& item) {
+    for (NutrientKey key : kNutrientKeys) {
+        if (!nutrient_field(item.nutrients, key).has_value()) continue;
+        NutrientTag tag;
+        tag.source = NutrientSource::estimate;
+        source_field(item.sources, key) = tag;
+    }
+}
+
 double scale_amount(double amount, double factor) {
     if (factor == 1.0) return amount;
     double exact = amount * factor;
@@ -146,6 +155,7 @@ ValidatedItems scale_saved_meal(const std::vector<MealItem>& items, const Nutrie
         for (auto& item : scaled) {
             item.nutrients = scale_nutrients(item.nutrients, scale.servings);
             if (item.amount) item.amount = scale_amount(*item.amount, scale.servings);
+            retag_estimates(item);
         }
     }
 
@@ -170,6 +180,7 @@ ValidatedItems scale_saved_meal(const std::vector<MealItem>& items, const Nutrie
             double factor = change.second / *item.amount;
             item.nutrients = scale_nutrients(item.nutrients, factor);
             item.amount = change.second;
+            if (factor != 1.0) retag_estimates(item);
         }
     }
 
