@@ -111,6 +111,17 @@ describe("OAuth flow", () => {
     assert.equal(plainRedirect.searchParams.get("error"), "invalid_request");
     assert.equal(plainRedirect.searchParams.get("code"), null);
 
+    const omitted = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId, { code_challenge_method: undefined }),
+      headers: {},
+    });
+    assert.equal(omitted.status, 302);
+    const omittedRedirect = new URL(header(omitted.headers, "location") ?? "", BASE);
+    assert.equal(omittedRedirect.origin + omittedRedirect.pathname, CALLBACK);
+    assert.equal(omittedRedirect.searchParams.get("error"), "invalid_request");
+    assert.equal(omittedRedirect.searchParams.get("code"), null);
+
     const foreign = await app.handle({
       method: "GET",
       url: authorizeUrl(clientId, { redirect_uri: "https://evil.example/cb" }),

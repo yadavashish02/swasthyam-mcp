@@ -75,7 +75,7 @@ describe("redirect URIs", () => {
 describe("PKCE", () => {
   test("only S256 is allowed", () => {
     assert.equal(pkceMethodAllowed("S256"), true);
-    assert.equal(pkceMethodAllowed(undefined), true);
+    assert.equal(pkceMethodAllowed(undefined), false);
     assert.equal(pkceMethodAllowed("plain"), false);
   });
 
@@ -113,7 +113,6 @@ describe("resource indicators", () => {
   test("this server's /mcp resource is accepted, including a tools query", () => {
     assert.equal(resourceAllowed("https://swasthyam.example/mcp", base), true);
     assert.equal(resourceAllowed("https://swasthyam.example/mcp?tools=meals,water", base), true);
-    assert.equal(resourceAllowed("https://swasthyam.example", base), true);
     assert.equal(
       normalizeResource("HTTPS://Swasthyam.Example/mcp/"),
       "https://swasthyam.example/mcp",
@@ -122,6 +121,7 @@ describe("resource indicators", () => {
 
   test("a foreign or malformed resource is refused", () => {
     assert.equal(resourceAllowed("https://evil.example/mcp", base), false);
+    assert.equal(resourceAllowed("https://swasthyam.example", base), false);
     assert.equal(resourceAllowed("https://swasthyam.example/other", base), false);
     assert.equal(resourceAllowed("https://swasthyam.example/mcp#x", base), false);
     assert.equal(normalizeResource("not a url"), null);
