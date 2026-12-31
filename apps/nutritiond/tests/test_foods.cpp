@@ -10,7 +10,7 @@ static std::vector<CatalogFood> catalog() {
     auto roti = food("indb-roti", FoodSource::indb, "Roti", {"roti", "chapati", "phulka", "रोटी"},
                      macros(300, 9, 55, 4));
     roti.portions = {{"roti", 40, "1 roti"}};
-    auto usda_bread = food("usda-bread", FoodSource::usda, "Bread, wheat", {"bread", "roti bread"},
+    auto usda_bread = food("usda-bread", FoodSource::usda, "Bread, wheat", {"bread", "roti bread", "atta"},
                            macros(250, 10, 45, 3));
     usda_bread.source_id = "98765";
     auto maggi = food("off-maggi", FoodSource::off, "Maggi 2-Minute Noodles", {"maggi"},
@@ -42,8 +42,13 @@ TEST(search_accepts_hindi) {
 
 TEST(search_prefers_ifct_over_usda_when_both_match) {
     auto hits = rank_foods(catalog(), "atta", "user-a");
-    CHECK(!hits.empty());
-    CHECK_EQ(hits.front().food.source, FoodSource::ifct);
+    CHECK(hits.size() >= 2u);
+    CHECK_EQ(hits.front().food.id, "ifct-atta");
+    bool saw_usda = false;
+    for (const auto& hit : hits) {
+        if (hit.food.id == "usda-bread") saw_usda = true;
+    }
+    CHECK(saw_usda);
 }
 
 TEST(user_food_is_visible_to_owner) {

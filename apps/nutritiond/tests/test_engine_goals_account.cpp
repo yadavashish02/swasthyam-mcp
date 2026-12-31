@@ -128,10 +128,16 @@ TEST(export_includes_alcohol_even_when_tracking_is_off) {
 TEST(delete_account_removes_only_that_user) {
     FrozenClock clock{kNoonIstMs};
     auto engine = make_engine(clock);
-    REQUIRE_OK(engine.log_meal("user-a", meal_req("a", macros(100, 1, 1, 1))));
+    auto logged_a = engine.log_meal("user-a", meal_req("a", macros(100, 1, 1, 1)));
+    REQUIRE_OK(logged_a);
     REQUIRE_OK(engine.log_meal("user-b", meal_req("b", macros(100, 1, 1, 1))));
     REQUIRE_OK(engine.delete_account("user-a"));
     REQUIRE_ERR(engine.get_profile("user-a"), ErrorCode::not_found);
+    REQUIRE_ERR(engine.get_meal("user-a", logged_a.value().id), ErrorCode::not_found);
+    auto remaining = engine.get_meals_today("user-a");
+    CHECK(!remaining.ok() || remaining.value().empty());
+    auto exported = engine.export_all_data("user-a");
+    CHECK(!exported.ok() || exported.value().meals.empty());
     auto other = engine.get_meals_today("user-b");
     REQUIRE_OK(other);
     CHECK_EQ(other.value().size(), 1u);
