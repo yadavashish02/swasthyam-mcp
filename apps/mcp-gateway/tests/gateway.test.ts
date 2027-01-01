@@ -91,6 +91,34 @@ describe("MCP gateway", () => {
     }
   });
 
+  test("repeated ?tools= values include every known group and refuse any unknown group", async () => {
+    const app = gateway("valid");
+    const list = async (query: string) =>
+      app.handle({
+        method: "POST",
+        url: `https://swasthyam.example/mcp?${query}`,
+        headers: {
+          authorization: "Bearer tok",
+          "content-type": "application/json",
+        },
+        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      });
+
+    const both = await list("tools=meals&tools=water");
+    assert.equal(both.status, 200);
+    const bothNames = (
+      both.body as { result: { tools: Array<{ name: string }> } }
+    ).result.tools.map((t) => t.name);
+    assert.ok(bothNames.includes("log_meal"));
+    assert.ok(bothNames.includes("log_water"));
+    assert.ok(!bothNames.includes("log_weight"));
+
+    for (const query of ["tools=meals&tools=photos", "tools=photos&tools=meals"]) {
+      const res = await list(query);
+      assert.equal(res.status, 400, query);
+    }
+  });
+
   test("tools/list with ?tools=meals returns core tools plus meals", async () => {
     const app = gateway("valid");
     const res = await app.handle({
@@ -282,6 +310,9 @@ describe("MCP gateway", () => {
     assert.equal(logMeal!.inputSchema.type, "object");
     assert.ok(((logMeal!.inputSchema.required as string[]) ?? []).includes("description"));
     assert.ok("calories" in ((logMeal!.inputSchema.properties as Record<string, unknown>) ?? {}));
+    assert.ok(logMeal!.inputSchema.oneOf);
+    assert.equal(logMeal!.inputSchema.anyOf, undefined);
+    assert.ok(logMeal!.inputSchema.not);
     const planProps = (updatePlan!.inputSchema.properties as Record<string, unknown>) ?? {};
     for (const field of ["description", "planned_for", "meal_type", "notes", "planned_meal_id"]) {
       assert.ok(field in planProps, field);

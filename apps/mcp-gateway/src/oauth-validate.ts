@@ -40,6 +40,9 @@ const DENIED_SCHEMES: ReadonlySet<string> = new Set([
   "chrome-extension",
   "moz-extension",
   "resource",
+  "ms-msdt",
+  "search-ms",
+  "ms-officecmd",
 ]);
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);

@@ -45,6 +45,15 @@ describe("redirect URIs", () => {
     }
   });
 
+  test("ms-msdt, search-ms, and ms-officecmd redirects are refused while cursor stays allowed", () => {
+    assert.equal(parseRedirectUri("cursor://anysphere.cursor-mcp/oauth/callback").ok, true);
+    assert.equal(parseRedirectUri("javascript:alert(1)").ok, false);
+    assert.equal(parseRedirectUri("http://[::1]:9/cb").ok, true);
+    for (const uri of ["ms-msdt:/callback", "search-ms:/callback", "ms-officecmd:/callback"]) {
+      assert.equal(parseRedirectUri(uri).ok, false, uri);
+    }
+  });
+
   test("redirect URIs have a length cap", () => {
     const base = "https://claude.ai/";
     const atCap = base + "a".repeat(REDIRECT_URI_MAX_LENGTH - base.length);

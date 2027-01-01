@@ -233,11 +233,12 @@ function storedMealBody(existing: Record<string, unknown>): Record<string, unkno
   if (existing.meal_type !== undefined) body.meal_type = existing.meal_type;
   if (existing.notes !== undefined) body.notes = existing.notes;
   if (existing.logged_at !== undefined) body.logged_at = existing.logged_at;
-  if (existing.food_ref !== undefined) body.food_ref = existing.food_ref;
   const items = Array.isArray(existing.items) ? existing.items : [];
   if (items.length > 0) {
     body.items = items.map(flattenSavedItem);
+    return body;
   }
+  if (existing.food_ref !== undefined) body.food_ref = existing.food_ref;
   const nutrients = nutrientSource(existing);
   for (const key of NUTRIENT_KEYS) {
     if (nutrients[key] !== undefined && nutrients[key] !== null) body[key] = nutrients[key];
@@ -262,15 +263,22 @@ function mergeSavedMealUpdate(
   for (const key of ["description", "logged_at", "meal_type", "notes"] as const) {
     if (parsed[key] !== undefined) body[key] = parsed[key];
   }
+  const storedItems = Array.isArray(existing.items) ? existing.items : [];
   if (parsed.items !== undefined) {
     body.items = parsed.items;
     for (const key of NUTRIENT_KEYS) delete body[key];
-    if (parsed.food_ref !== undefined) body.food_ref = parsed.food_ref;
-  } else if (callerSentNutrients(parsed) || parsed.food_ref !== undefined) {
-    const storedItems = Array.isArray(existing.items) ? existing.items : [];
-    if (storedItems.length === 0) {
-      delete body.items;
+    delete body.food_ref;
+  } else if (storedItems.length > 0) {
+    if (callerSentNutrients(parsed)) {
+      throw new ToolError("totals-only update is refused when the meal has items");
     }
+    if (parsed.food_ref !== undefined) {
+      throw new ToolError("a meal-level food_ref cannot sit beside items");
+    }
+    for (const key of NUTRIENT_KEYS) delete body[key];
+    delete body.food_ref;
+  } else if (callerSentNutrients(parsed) || parsed.food_ref !== undefined) {
+    delete body.items;
     for (const key of NUTRIENT_KEYS) {
       if (parsed[key] !== undefined) body[key] = parsed[key];
     }

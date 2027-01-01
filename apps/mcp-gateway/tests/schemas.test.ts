@@ -12,7 +12,9 @@ import {
   logWaterInput,
   lookupBarcodeInput,
   optionalNutrientFields,
+  planMealInput,
   plannedMealIdInput,
+  saveMealInput,
   searchFoodsInput,
   setNutritionGoalsInput,
   setTimezoneInput,
@@ -98,6 +100,73 @@ describe("tool input schemas", () => {
       fiber_g: null,
     });
     assert.equal(blankFiber.fiber_g, undefined);
+  });
+
+  test("log_meal, save_meal, plan_meal, and update_meal refuse items beside meal totals or a meal-level food_ref", () => {
+    const item = {
+      name: "roti",
+      amount: 2,
+      unit: "roti",
+      calories: 240,
+      protein_g: 8,
+      carbs_g: 44,
+      fat_g: 4,
+    };
+    const foodRef = { source: "ifct", id: "ifct-atta", amount_g: 40 };
+    assertRefused(() =>
+      logMealInput.parse({
+        description: "thali",
+        items: [item],
+        calories: 240,
+        protein_g: 8,
+        carbs_g: 44,
+        fat_g: 4,
+      }),
+    );
+    assertRefused(() =>
+      logMealInput.parse({
+        description: "thali",
+        items: [item],
+        food_ref: foodRef,
+      }),
+    );
+    assertRefused(() =>
+      saveMealInput.parse({
+        name: "Thali",
+        description: "thali",
+        items: [item],
+        calories: 240,
+      }),
+    );
+    assertRefused(() =>
+      planMealInput.parse({
+        description: "thali",
+        planned_for: "2026-03-16",
+        items: [item],
+        food_ref: foodRef,
+      }),
+    );
+    assertRefused(() =>
+      updateMealInput.parse({
+        meal_id: "meal-1",
+        items: [item],
+        calories: 240,
+      }),
+    );
+    const itemsOnly = logMealInput.parse({ description: "thali", items: [item] });
+    assert.equal(itemsOnly.items.length, 1);
+    const totalsOnly = logMealInput.parse({
+      description: "dal chawal",
+      calories: 650,
+      protein_g: 22,
+      carbs_g: 90,
+      fat_g: 12,
+    });
+    assert.equal(totalsOnly.calories, 650);
+    const updateItems = updateMealInput.parse({ meal_id: "meal-1", items: [item] });
+    assert.equal(updateItems.items.length, 1);
+    const updateTotals = updateMealInput.parse({ meal_id: "meal-1", calories: 220 });
+    assert.equal(updateTotals.calories, 220);
   });
 
   test("log_meal refuses a negative nutrient and drops a caller user_id", () => {

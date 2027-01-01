@@ -33,6 +33,45 @@ export function optionalNutrientFields(): string[] {
 const optionalNutrient = blankAsAbsent(z.coerce.number().min(0).optional());
 const requiredMacro = z.coerce.number().min(0);
 
+const MEAL_TOTAL_KEYS = [
+  "calories",
+  "protein_g",
+  "carbs_g",
+  "fat_g",
+  ...OPTIONAL_NUTRIENT_FIELDS,
+] as const;
+
+function mealHasItems(value: { items?: unknown }): boolean {
+  return Array.isArray(value.items) && value.items.length > 0;
+}
+
+function mealTotalsSent(value: Record<string, unknown>): boolean {
+  return MEAL_TOTAL_KEYS.some((key) => value[key] !== undefined);
+}
+
+function refuseItemsBesideTotals(
+  value: Record<string, unknown> & { items?: unknown; food_ref?: unknown },
+  ctx: z.RefinementCtx,
+  checkFoodRef: boolean,
+): boolean {
+  if (!mealHasItems(value)) return false;
+  if (mealTotalsSent(value)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "items and meal totals cannot be sent together",
+      path: ["items"],
+    });
+  }
+  if (checkFoodRef && value.food_ref !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "a meal-level food_ref cannot sit beside items",
+      path: ["food_ref"],
+    });
+  }
+  return true;
+}
+
 const nutrientShape = {
   calories: blankAsAbsent(requiredMacro.optional()),
   protein_g: blankAsAbsent(requiredMacro.optional()),
@@ -87,7 +126,7 @@ export const logMealInput: z.ZodTypeAny = z
     alcohol_g: optionalNutrient,
   })
   .superRefine((value, ctx) => {
-    if (value.items && value.items.length > 0) return;
+    if (refuseItemsBesideTotals(value, ctx, true)) return;
     for (const key of ["calories", "protein_g", "carbs_g", "fat_g"] as const) {
       if (value[key] === undefined) {
         ctx.addIssue({
@@ -99,26 +138,30 @@ export const logMealInput: z.ZodTypeAny = z
     }
   });
 
-export const updateMealInput: z.ZodTypeAny = z.object({
-  meal_id: z.string().min(1),
-  description: z.string().min(1).optional(),
-  logged_at: z.string().optional(),
-  meal_type: z.string().optional(),
-  notes: z.string().optional(),
-  items: z.array(mealItemInput).min(1).optional(),
-  calories: blankAsAbsent(requiredMacro.optional()),
-  protein_g: blankAsAbsent(requiredMacro.optional()),
-  carbs_g: blankAsAbsent(requiredMacro.optional()),
-  fat_g: blankAsAbsent(requiredMacro.optional()),
-  fiber_g: optionalNutrient,
-  sugar_g: optionalNutrient,
-  added_sugar_g: optionalNutrient,
-  saturated_fat_g: optionalNutrient,
-  trans_fat_g: optionalNutrient,
-  sodium_mg: optionalNutrient,
-  caffeine_mg: optionalNutrient,
-  alcohol_g: optionalNutrient,
-});
+export const updateMealInput: z.ZodTypeAny = z
+  .object({
+    meal_id: z.string().min(1),
+    description: z.string().min(1).optional(),
+    logged_at: z.string().optional(),
+    meal_type: z.string().optional(),
+    notes: z.string().optional(),
+    items: z.array(mealItemInput).min(1).optional(),
+    calories: blankAsAbsent(requiredMacro.optional()),
+    protein_g: blankAsAbsent(requiredMacro.optional()),
+    carbs_g: blankAsAbsent(requiredMacro.optional()),
+    fat_g: blankAsAbsent(requiredMacro.optional()),
+    fiber_g: optionalNutrient,
+    sugar_g: optionalNutrient,
+    added_sugar_g: optionalNutrient,
+    saturated_fat_g: optionalNutrient,
+    trans_fat_g: optionalNutrient,
+    sodium_mg: optionalNutrient,
+    caffeine_mg: optionalNutrient,
+    alcohol_g: optionalNutrient,
+  })
+  .superRefine((value, ctx) => {
+    refuseItemsBesideTotals(value, ctx, false);
+  });
 
 export const searchFoodsInput: z.ZodTypeAny = z.object({
   query: z.string().min(1),

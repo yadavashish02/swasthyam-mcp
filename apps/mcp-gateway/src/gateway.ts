@@ -153,7 +153,8 @@ export function createGateway(deps: GatewayDeps): {
       }
 
       const userId = userIdFromAuth({ userId: lookup.userId });
-      const toolsParam = url.searchParams.has("tools") ? url.searchParams.get("tools") : null;
+      const toolsValues = url.searchParams.getAll("tools");
+      const toolsParam = toolsValues.length === 0 ? null : toolsValues.join(",");
       const selection = parseToolGroups(toolsParam);
       if (!selection.ok) {
         return json(400, {

@@ -199,20 +199,52 @@ function mergeObjects(left: JsonSchema, right: JsonSchema): JsonSchema {
   };
 }
 
+const MEAL_TOTAL_SCHEMA_KEYS = [
+  "calories",
+  "protein_g",
+  "carbs_g",
+  "fat_g",
+  "fiber_g",
+  "sugar_g",
+  "added_sugar_g",
+  "saturated_fat_g",
+  "trans_fat_g",
+  "sodium_mg",
+  "caffeine_mg",
+  "alcohol_g",
+] as const;
+
+function refuseItemsBesideMealTotals(schema: JsonSchema, includeFoodRef: boolean): JsonSchema {
+  const conflicts: JsonSchema[] = MEAL_TOTAL_SCHEMA_KEYS.map((key) => ({
+    required: ["items", key],
+  }));
+  if (includeFoodRef) conflicts.push({ required: ["items", "food_ref"] });
+  return {
+    ...schema,
+    not: { anyOf: conflicts },
+  };
+}
+
 function withMealRequirements(name: string, schema: JsonSchema): JsonSchema {
+  if (name === "update_meal") {
+    return refuseItemsBesideMealTotals(schema, false);
+  }
   if (name !== "log_meal" && name !== "save_meal" && name !== "plan_meal") return schema;
   const required = new Set((schema.required as string[] | undefined) ?? []);
   required.add("description");
   if (name === "save_meal") required.add("name");
   if (name === "plan_meal") required.add("planned_for");
-  return {
-    ...schema,
-    required: [...required],
-    anyOf: [
-      { required: ["items"] },
-      { required: ["calories", "protein_g", "carbs_g", "fat_g"] },
-    ],
-  };
+  return refuseItemsBesideMealTotals(
+    {
+      ...schema,
+      required: [...required],
+      oneOf: [
+        { required: ["items"] },
+        { required: ["calories", "protein_g", "carbs_g", "fat_g"] },
+      ],
+    },
+    true,
+  );
 }
 
 export function inputSchemaFor(toolName: string): JsonSchema {

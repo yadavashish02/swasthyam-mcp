@@ -108,6 +108,77 @@ describe("tool handlers", () => {
     assert.equal(body.fiber_g, undefined);
   });
 
+  test("mixed meal items and meal-level totals are refused before a backend write", async () => {
+    const backend = recordingBackend();
+    const item = {
+      name: "roti",
+      amount: 2,
+      unit: "roti",
+      calories: 240,
+      protein_g: 8,
+      carbs_g: 44,
+      fat_g: 4,
+    };
+    const cases: Array<[string, Record<string, unknown>]> = [
+      [
+        "log_meal",
+        {
+          description: "thali",
+          items: [item],
+          calories: 240,
+          protein_g: 8,
+          carbs_g: 44,
+          fat_g: 4,
+        },
+      ],
+      [
+        "log_meal",
+        {
+          description: "thali",
+          items: [item],
+          food_ref: { source: "ifct", id: "ifct-atta", amount_g: 40 },
+        },
+      ],
+      [
+        "save_meal",
+        {
+          name: "Thali",
+          description: "thali",
+          items: [item],
+          calories: 240,
+        },
+      ],
+      [
+        "plan_meal",
+        {
+          description: "thali",
+          planned_for: "2026-03-16",
+          items: [item],
+          food_ref: { source: "ifct", id: "ifct-atta", amount_g: 40 },
+        },
+      ],
+      [
+        "update_meal",
+        {
+          meal_id: "meal-1",
+          items: [item],
+          calories: 240,
+        },
+      ],
+    ];
+    for (const [name, args] of cases) {
+      let result;
+      try {
+        result = await callTool(name, args, ctx(backend.client));
+      } catch (err) {
+        if (err instanceof NotImplementedError) throw err;
+        result = { isError: true, text: String(err) };
+      }
+      assert.equal(result.isError, true, name);
+    }
+    assert.equal(backend.calls.length, 0);
+  });
+
   test("invalid log_meal input is an error and never reaches nutritiond", async () => {
     const backend = recordingBackend();
     let result;
@@ -370,26 +441,110 @@ describe("tool handlers", () => {
     assert.equal(body.fat_g, 4);
   });
 
-  test("update_saved_meal calories-only keeps itemized meal items and unspecified macros", async () => {
-    const backend = savedMealBackend({
-      id: "saved-1",
-      user_id: "user-a",
-      name: "Poha",
-      description: "poha",
-      meal_type: "breakfast",
-      nutrients: { calories: 300, protein_g: 8, carbs_g: 50, fat_g: 6 },
-      items: [
+  test("update_saved_meal calories-only is refused when the saved meal has items", async () => {
+    const backend = savedMealBackend(itemizedSavedMeal());
+    let result;
+    try {
+      result = await callTool(
+        "update_saved_meal",
+        { saved_meal_id: "saved-1", calories: 220 },
+        ctx(backend.client),
+      );
+    } catch (err) {
+      if (err instanceof NotImplementedError) throw err;
+      result = { isError: true, text: String(err) };
+    }
+    assert.equal(result.isError, true);
+    assert.equal(
+      backend.calls.filter((call) => call.method === "PATCH").length,
+      0,
+    );
+  });
+
+  test("update_saved_meal food_ref-only is refused when the saved meal has items", async () => {
+    const backend = savedMealBackend(itemizedSavedMeal());
+    let result;
+    try {
+      result = await callTool(
+        "update_saved_meal",
         {
-          name: "poha",
-          amount: 150,
-          unit: "g",
-          calories: 300,
-          protein_g: 8,
-          carbs_g: 50,
-          fat_g: 6,
+          saved_meal_id: "saved-1",
+          food_ref: { source: "ifct", id: "ifct-atta", amount_g: 40 },
         },
-      ],
-    });
+        ctx(backend.client),
+      );
+    } catch (err) {
+      if (err instanceof NotImplementedError) throw err;
+      result = { isError: true, text: String(err) };
+    }
+    assert.equal(result.isError, true);
+    assert.equal(
+      backend.calls.filter((call) => call.method === "PATCH").length,
+      0,
+    );
+  });
+
+  test("update_saved_meal rename-only keeps itemized meal items and omits meal totals", async () => {
+    const backend = savedMealBackend(itemizedSavedMeal());
+    const result = await callTool(
+      "update_saved_meal",
+      { saved_meal_id: "saved-1", name: "Poha bowl" },
+      ctx(backend.client),
+    );
+    assert.equal(result.isError ?? false, false);
+    const patch = backend.calls.find((call) => call.method === "PATCH");
+    assert.ok(patch);
+    const body = patch!.body as Record<string, unknown>;
+    assert.equal(body.name, "Poha bowl");
+    assert.ok(Array.isArray(body.items));
+    assert.equal((body.items as unknown[]).length, 1);
+    assert.equal((body.items as Array<{ name: string }>)[0]?.name, "poha");
+    assert.equal(body.calories, undefined);
+    assert.equal(body.protein_g, undefined);
+    assert.equal(body.carbs_g, undefined);
+    assert.equal(body.fat_g, undefined);
+    assert.equal(body.food_ref, undefined);
+  });
+
+  test("update_saved_meal replacement items omit meal-level totals", async () => {
+    const backend = savedMealBackend(itemizedSavedMeal());
+    const result = await callTool(
+      "update_saved_meal",
+      {
+        saved_meal_id: "saved-1",
+        items: [
+          {
+            name: "upma",
+            amount: 150,
+            unit: "g",
+            calories: 220,
+            protein_g: 6,
+            carbs_g: 40,
+            fat_g: 4,
+          },
+        ],
+        calories: 220,
+        protein_g: 6,
+        carbs_g: 40,
+        fat_g: 4,
+      },
+      ctx(backend.client),
+    );
+    assert.equal(result.isError ?? false, false);
+    const patch = backend.calls.find((call) => call.method === "PATCH");
+    assert.ok(patch);
+    const body = patch!.body as Record<string, unknown>;
+    assert.ok(Array.isArray(body.items));
+    assert.equal((body.items as Array<{ name: string }>)[0]?.name, "upma");
+    assert.equal(body.calories, undefined);
+    assert.equal(body.protein_g, undefined);
+    assert.equal(body.carbs_g, undefined);
+    assert.equal(body.fat_g, undefined);
+    assert.equal(body.food_ref, undefined);
+  });
+
+  test("update_saved_meal calories-only keeps unspecified macros on a totals-only meal", async () => {
+    const backend = savedMealBackend();
     const result = await callTool(
       "update_saved_meal",
       { saved_meal_id: "saved-1", calories: 220 },
@@ -403,9 +558,7 @@ describe("tool handlers", () => {
     assert.equal(body.protein_g, 8);
     assert.equal(body.carbs_g, 50);
     assert.equal(body.fat_g, 6);
-    assert.ok(Array.isArray(body.items));
-    assert.equal((body.items as unknown[]).length, 1);
-    assert.equal((body.items as Array<{ name: string }>)[0]?.name, "poha");
+    assert.equal(body.items, undefined);
   });
 
   test("update_saved_meal refuses a missing saved meal without a write", async () => {
@@ -494,6 +647,29 @@ function payloadBackend(payload: unknown) {
   return {
     calls,
     client: new NutritiondClient("http://127.0.0.1:8081", "s3cret", fetchImpl),
+  };
+}
+
+function itemizedSavedMeal(): Record<string, unknown> {
+  return {
+    id: "saved-1",
+    user_id: "user-a",
+    name: "Poha",
+    description: "poha",
+    meal_type: "breakfast",
+    food_ref: { source: "ifct", id: "ifct-poha", amount_g: 150 },
+    nutrients: { calories: 300, protein_g: 8, carbs_g: 50, fat_g: 6 },
+    items: [
+      {
+        name: "poha",
+        amount: 150,
+        unit: "g",
+        calories: 300,
+        protein_g: 8,
+        carbs_g: 50,
+        fat_g: 6,
+      },
+    ],
   };
 }
 
