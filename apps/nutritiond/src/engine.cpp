@@ -1,6 +1,7 @@
 #include "swasthyam/engine.hpp"
 
 #include "internal.hpp"
+#include "pg.hpp"
 #include "swasthyam/foods.hpp"
 #include "swasthyam/meal_items.hpp"
 #include "swasthyam/nutrients.hpp"
@@ -9,6 +10,7 @@
 #include "swasthyam/units.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -32,10 +34,92 @@ struct Engine::Impl {
     std::unordered_map<UserId, Goals> goals;
     std::unordered_map<UserId, std::vector<std::pair<std::string, Goals>>> goal_history;
     std::vector<CatalogFood> catalog;
+    std::unique_ptr<PgStore> pg;
+    int sync_depth = 0;
+    UserId sync_user;
+    bool catalog_dirty = false;
 
     std::string new_id(const char* prefix) {
+        if (pg) return std::string(prefix) + std::to_string(pg->next_id());
         return std::string(prefix) + std::to_string(next_id++);
     }
+
+    PgSnapshot snapshot() const {
+        PgSnapshot snap;
+        snap.profiles = profiles;
+        snap.meals = meals;
+        snap.saved = saved;
+        snap.planned = planned;
+        snap.water = water;
+        snap.weight = weight;
+        snap.body = body;
+        snap.sleep = sleep;
+        snap.activity = activity;
+        snap.goals = goals;
+        snap.goal_history = goal_history;
+        snap.catalog = catalog;
+        return snap;
+    }
+
+    void restore(PgSnapshot snap) {
+        profiles = std::move(snap.profiles);
+        meals = std::move(snap.meals);
+        saved = std::move(snap.saved);
+        planned = std::move(snap.planned);
+        water = std::move(snap.water);
+        weight = std::move(snap.weight);
+        body = std::move(snap.body);
+        sleep = std::move(snap.sleep);
+        activity = std::move(snap.activity);
+        goals = std::move(snap.goals);
+        goal_history = std::move(snap.goal_history);
+        catalog = std::move(snap.catalog);
+    }
+
+    void hydrate(const UserId& user_id) {
+        if (!pg) return;
+        if (sync_depth > 0) {
+            ++sync_depth;
+            return;
+        }
+        PgSnapshot snap = snapshot();
+        pg->load_catalog(snap.catalog);
+        if (!user_id.empty()) pg->load_user(user_id, snap);
+        restore(std::move(snap));
+        sync_user = user_id;
+        catalog_dirty = false;
+        sync_depth = 1;
+    }
+
+    void flush() {
+        if (!pg) return;
+        PgSnapshot snap = snapshot();
+        if (!sync_user.empty()) pg->save_user(sync_user, snap);
+        if (catalog_dirty) pg->save_catalog(snap.catalog);
+    }
+
+    void release_sync(bool persist) {
+        if (!pg) return;
+        if (sync_depth <= 0) return;
+        if (--sync_depth == 0) {
+            if (persist) flush();
+            sync_user.clear();
+            catalog_dirty = false;
+        }
+    }
+};
+
+struct Engine::PersistScope {
+    Engine::Impl* impl = nullptr;
+    explicit PersistScope(Engine::Impl& impl_, const UserId& user_id) : impl(&impl_) {
+        impl->hydrate(user_id);
+    }
+    ~PersistScope() {
+        if (!impl) return;
+        impl->release_sync(std::uncaught_exceptions() == 0);
+    }
+    PersistScope(const PersistScope&) = delete;
+    PersistScope& operator=(const PersistScope&) = delete;
 };
 
 namespace {
@@ -47,6 +131,9 @@ auto guarded(Fn fn) -> decltype(fn()) {
     } catch (const Error& e) {
         using R = decltype(fn());
         return R::failure(e);
+    } catch (const std::exception& e) {
+        using R = decltype(fn());
+        return R::failure(Error{ErrorCode::invalid_argument, e.what()});
     }
 }
 
@@ -263,6 +350,24 @@ Engine Engine::in_memory(Clock& clock) {
     return Engine(std::move(impl));
 }
 
+Engine Engine::postgres(Clock& clock, std::string_view conninfo) {
+    try {
+        auto impl = std::make_unique<Impl>();
+        impl->clock = &clock;
+        impl->pg = std::make_unique<PgStore>(std::string(conninfo));
+        impl->pg->load_catalog(impl->catalog);
+        return Engine(std::move(impl));
+    } catch (const Error&) {
+        throw;
+    } catch (const std::exception& e) {
+        throw Error(ErrorCode::invalid_argument, e.what());
+    }
+}
+
+Engine Engine::postgres_from_env(Clock& clock) {
+    return postgres(clock, postgres_conninfo_from_env());
+}
+
 Engine::Engine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Engine::Engine(Engine&&) noexcept = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
@@ -270,6 +375,7 @@ Engine::~Engine() = default;
 
 Result<Profile> Engine::ensure_profile(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         if (user_id.empty()) invalid("user_id is required");
         auto it = impl_->profiles.find(user_id);
         if (it == impl_->profiles.end()) {
@@ -285,6 +391,7 @@ Result<Profile> Engine::ensure_profile(const UserId& user_id) {
 
 Result<Profile> Engine::get_profile(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto it = impl_->profiles.find(user_id);
         if (it == impl_->profiles.end()) fail(ErrorCode::not_found, "profile not found");
         return Result<Profile>::success(it->second);
@@ -293,6 +400,7 @@ Result<Profile> Engine::get_profile(const UserId& user_id) {
 
 Result<Profile> Engine::set_timezone(const UserId& user_id, std::string_view tz) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = ensure_profile(user_id);
         if (!profile.ok()) return profile;
         if (!validate_tz(tz)) invalid("unknown timezone");
@@ -304,6 +412,7 @@ Result<Profile> Engine::set_timezone(const UserId& user_id, std::string_view tz)
 
 Result<Profile> Engine::set_weight_unit(const UserId& user_id, WeightUnit unit) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         impl_->profiles[user_id].weight_unit = unit;
         return Result<Profile>::success(impl_->profiles[user_id]);
@@ -312,6 +421,7 @@ Result<Profile> Engine::set_weight_unit(const UserId& user_id, WeightUnit unit) 
 
 Result<Profile> Engine::set_length_unit(const UserId& user_id, LengthUnit unit) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         impl_->profiles[user_id].length_unit = unit;
         return Result<Profile>::success(impl_->profiles[user_id]);
@@ -320,6 +430,7 @@ Result<Profile> Engine::set_length_unit(const UserId& user_id, LengthUnit unit) 
 
 Result<Profile> Engine::set_alcohol_tracking(const UserId& user_id, bool enabled) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         impl_->profiles[user_id].alcohol_tracking = enabled;
         return Result<Profile>::success(impl_->profiles[user_id]);
@@ -328,6 +439,7 @@ Result<Profile> Engine::set_alcohol_tracking(const UserId& user_id, bool enabled
 
 Result<Profile> Engine::set_language(const UserId& user_id, std::string_view language) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         impl_->profiles[user_id].language = std::string(language);
         return Result<Profile>::success(impl_->profiles[user_id]);
@@ -336,6 +448,7 @@ Result<Profile> Engine::set_language(const UserId& user_id, std::string_view lan
 
 Result<Profile> Engine::set_activity_credit(const UserId& user_id, std::optional<int> pct) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         if (pct && (*pct < 0 || *pct > 100)) invalid("activity credit must be 0 to 100");
         impl_->profiles[user_id].activity_credit_pct = pct;
@@ -345,6 +458,7 @@ Result<Profile> Engine::set_activity_credit(const UserId& user_id, std::optional
 
 Result<CurrentTime> Engine::current_time(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = ensure_profile(user_id);
         if (!profile.ok()) return Result<CurrentTime>::failure(profile.error());
         CurrentTime t;
@@ -359,6 +473,7 @@ Result<CurrentTime> Engine::current_time(const UserId& user_id) {
 
 Result<Meal> Engine::log_meal(const UserId& user_id, const LogMealRequest& req) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         if (req.idempotency_key && !req.idempotency_key->empty()) {
             for (const auto& meal : impl_->meals[user_id]) {
@@ -385,6 +500,7 @@ Result<Meal> Engine::log_meal(const UserId& user_id, const LogMealRequest& req) 
 
 Result<Meal> Engine::update_meal(const UserId& user_id, const UpdateMealRequest& req) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         auto& rows = impl_->meals[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const Meal& m) { return m.id == req.meal_id; });
@@ -419,6 +535,7 @@ Result<Meal> Engine::update_meal(const UserId& user_id, const UpdateMealRequest&
 
 Result<void> Engine::delete_meal(const UserId& user_id, const Id& meal_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto& rows = impl_->meals[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const Meal& m) { return m.id == meal_id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "meal not found");
@@ -429,6 +546,7 @@ Result<void> Engine::delete_meal(const UserId& user_id, const Id& meal_id) {
 
 Result<Meal> Engine::get_meal(const UserId& user_id, const Id& meal_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         for (const auto& meal : impl_->meals[user_id]) {
             if (meal.id == meal_id) return Result<Meal>::success(meal);
         }
@@ -438,6 +556,7 @@ Result<Meal> Engine::get_meal(const UserId& user_id, const Id& meal_id) {
 
 Result<std::vector<Meal>> Engine::get_meals_today(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         return get_meals_by_date(user_id, today_of(profile, *impl_->clock));
     });
@@ -445,6 +564,7 @@ Result<std::vector<Meal>> Engine::get_meals_today(const UserId& user_id) {
 
 Result<std::vector<Meal>> Engine::get_meals_by_date(const UserId& user_id, std::string_view date) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(date);
         std::vector<Meal> out;
@@ -458,6 +578,7 @@ Result<std::vector<Meal>> Engine::get_meals_by_date(const UserId& user_id, std::
 Result<std::vector<Meal>> Engine::get_meals_by_date_range(const UserId& user_id, std::string_view start,
                                                           std::string_view end) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(start);
         require_calendar(end);
@@ -473,6 +594,7 @@ Result<std::vector<Meal>> Engine::get_meals_by_date_range(const UserId& user_id,
 
 Result<std::vector<Meal>> Engine::search_meals(const UserId& user_id, std::string_view query) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         std::string q = ascii_lower(trim_copy(query));
         if (q.empty()) invalid("search query is empty");
@@ -496,6 +618,7 @@ Result<std::vector<Meal>> Engine::search_meals(const UserId& user_id, std::strin
 
 Result<SavedMeal> Engine::save_meal(const UserId& user_id, std::string_view name, const LogMealRequest& req) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         std::string n = normalize_name(name);
         if (n.empty() || n.size() > static_cast<std::size_t>(kMaxSavedMealNameChars)) {
@@ -524,6 +647,7 @@ Result<SavedMeal> Engine::save_meal(const UserId& user_id, std::string_view name
 
 Result<std::vector<SavedMeal>> Engine::get_saved_meals(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         return Result<std::vector<SavedMeal>>::success(impl_->saved[user_id]);
     });
@@ -534,6 +658,7 @@ Result<Meal> Engine::log_saved_meal(const UserId& user_id, std::string_view name
                                     const std::vector<std::string>& leave_out,
                                     std::optional<std::string> logged_at) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         const SavedMeal* found = nullptr;
         std::string q = ascii_lower(normalize_name(name));
@@ -572,6 +697,7 @@ Result<Meal> Engine::log_saved_meal(const UserId& user_id, std::string_view name
 Result<SavedMeal> Engine::update_saved_meal(const UserId& user_id, const Id& id, std::string_view name,
                                             const LogMealRequest& req) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         auto& rows = impl_->saved[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const SavedMeal& s) { return s.id == id; });
@@ -599,6 +725,7 @@ Result<SavedMeal> Engine::update_saved_meal(const UserId& user_id, const Id& id,
 
 Result<void> Engine::delete_saved_meal(const UserId& user_id, const Id& id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto& rows = impl_->saved[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const SavedMeal& s) { return s.id == id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "saved meal not found");
@@ -610,6 +737,7 @@ Result<void> Engine::delete_saved_meal(const UserId& user_id, const Id& id) {
 Result<PlannedMeal> Engine::plan_meal(const UserId& user_id, std::string_view planned_for,
                                       const LogMealRequest& req) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         if (impl_->planned[user_id].size() >= static_cast<std::size_t>(kMaxPlannedMeals)) {
             invalid("planned meal limit reached");
@@ -638,6 +766,7 @@ Result<PlannedMeal> Engine::plan_meal(const UserId& user_id, std::string_view pl
 Result<std::vector<PlannedMeal>> Engine::get_meal_plan(const UserId& user_id, std::string_view start,
                                                        std::string_view end) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(start);
         require_calendar(end);
@@ -654,6 +783,7 @@ Result<std::vector<PlannedMeal>> Engine::get_meal_plan(const UserId& user_id, st
 Result<Meal> Engine::confirm_planned_meal(const UserId& user_id, const Id& plan_id,
                                           std::optional<std::string> logged_at) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         auto& rows = impl_->planned[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const PlannedMeal& p) { return p.id == plan_id; });
@@ -685,6 +815,7 @@ Result<PlannedMeal> Engine::update_planned_meal(const UserId& user_id, const Id&
                                                 std::optional<std::string> description,
                                                 std::optional<std::string> notes) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         auto& rows = impl_->planned[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const PlannedMeal& p) { return p.id == plan_id; });
@@ -708,6 +839,7 @@ Result<PlannedMeal> Engine::update_planned_meal(const UserId& user_id, const Id&
 
 Result<void> Engine::delete_planned_meal(const UserId& user_id, const Id& plan_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto& rows = impl_->planned[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const PlannedMeal& p) { return p.id == plan_id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "planned meal not found");
@@ -718,7 +850,9 @@ Result<void> Engine::delete_planned_meal(const UserId& user_id, const Id& plan_i
 
 Result<void> Engine::seed_catalog(const std::vector<CatalogFood>& foods) {
     return guarded([&] {
+        PersistScope sync(*impl_, "");
         impl_->catalog = foods;
+        impl_->catalog_dirty = true;
         return Result<void>::success();
     });
 }
@@ -726,6 +860,7 @@ Result<void> Engine::seed_catalog(const std::vector<CatalogFood>& foods) {
 Result<std::vector<FoodSearchHit>> Engine::search_foods(const UserId& user_id, std::string_view query,
                                                         std::optional<std::string> locale) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         std::string loc = locale.value_or(profile.language.value_or("en"));
         return Result<std::vector<FoodSearchHit>>::success(rank_foods(impl_->catalog, query, user_id, loc));
@@ -735,6 +870,7 @@ Result<std::vector<FoodSearchHit>> Engine::search_foods(const UserId& user_id, s
 Result<FoodMacros> Engine::get_food_macros(const UserId& user_id, std::string_view food_id,
                                            std::optional<double> amount_g) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         const CatalogFood* food = find_food(impl_->catalog, food_id, user_id);
         if (!food) fail(ErrorCode::not_found, "food not found");
@@ -751,6 +887,7 @@ Result<FoodMacros> Engine::get_food_macros(const UserId& user_id, std::string_vi
 Result<FoodMacros> Engine::get_food_macros_by_fdc_id(const UserId& user_id, std::string_view fdc_id,
                                                     std::optional<double> amount_g) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         const CatalogFood* food = nullptr;
         for (const auto& f : impl_->catalog) {
@@ -763,6 +900,7 @@ Result<FoodMacros> Engine::get_food_macros_by_fdc_id(const UserId& user_id, std:
 
 Result<CatalogFood> Engine::lookup_barcode(const UserId& user_id, std::string_view barcode) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         std::string digits = normalize_barcode(barcode);
         if (digits.empty()) invalid("invalid barcode");
@@ -778,6 +916,7 @@ Result<CatalogFood> Engine::lookup_barcode(const UserId& user_id, std::string_vi
 
 Result<WaterEntry> Engine::log_water(const UserId& user_id, int amount_ml, std::optional<std::string> logged_at) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         if (amount_ml < 1 || amount_ml > kMaxWaterMl) invalid("water amount is out of range");
         WaterEntry row;
@@ -792,6 +931,7 @@ Result<WaterEntry> Engine::log_water(const UserId& user_id, int amount_ml, std::
 
 Result<std::vector<WaterEntry>> Engine::get_water_today(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         return get_water_by_date(user_id, today_of(profile, *impl_->clock));
     });
@@ -799,6 +939,7 @@ Result<std::vector<WaterEntry>> Engine::get_water_today(const UserId& user_id) {
 
 Result<std::vector<WaterEntry>> Engine::get_water_by_date(const UserId& user_id, std::string_view date) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(date);
         std::vector<WaterEntry> out;
@@ -811,6 +952,7 @@ Result<std::vector<WaterEntry>> Engine::get_water_by_date(const UserId& user_id,
 
 Result<void> Engine::delete_water(const UserId& user_id, const Id& id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto& rows = impl_->water[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const WaterEntry& r) { return r.id == id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "water entry not found");
@@ -822,6 +964,7 @@ Result<void> Engine::delete_water(const UserId& user_id, const Id& id) {
 Result<WeightEntry> Engine::log_weight(const UserId& user_id, double value, std::optional<WeightUnit> unit,
                                        std::optional<std::string> logged_at) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         WeightUnit u = pick_write_unit(unit, profile.weight_unit);
         int grams = to_grams(value, u);
@@ -846,6 +989,7 @@ Result<WeightEntry> Engine::log_weight(const UserId& user_id, double value, std:
 
 Result<std::vector<WeightEntry>> Engine::get_weight_today(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         return get_weight_by_date(user_id, today_of(profile, *impl_->clock));
     });
@@ -853,6 +997,7 @@ Result<std::vector<WeightEntry>> Engine::get_weight_today(const UserId& user_id)
 
 Result<std::vector<WeightEntry>> Engine::get_weight_by_date(const UserId& user_id, std::string_view date) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(date);
         std::vector<WeightEntry> out;
@@ -866,6 +1011,7 @@ Result<std::vector<WeightEntry>> Engine::get_weight_by_date(const UserId& user_i
 Result<std::vector<WeightEntry>> Engine::get_weight_by_date_range(const UserId& user_id, std::string_view start,
                                                                   std::string_view end) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(start);
         require_calendar(end);
@@ -881,6 +1027,7 @@ Result<std::vector<WeightEntry>> Engine::get_weight_by_date_range(const UserId& 
 
 Result<std::vector<TrendPointWeight>> Engine::get_weight_trends(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         auto days = daily_weight_averages(impl_->weight[user_id], profile.timezone);
         return Result<std::vector<TrendPointWeight>>::success(trend_series(days));
@@ -890,6 +1037,7 @@ Result<std::vector<TrendPointWeight>> Engine::get_weight_trends(const UserId& us
 Result<WeightEntry> Engine::update_weight(const UserId& user_id, const Id& id, double value,
                                           std::optional<WeightUnit> unit) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         auto& rows = impl_->weight[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const WeightEntry& r) { return r.id == id; });
@@ -913,6 +1061,7 @@ Result<WeightEntry> Engine::update_weight(const UserId& user_id, const Id& id, d
 
 Result<void> Engine::delete_weight(const UserId& user_id, const Id& id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto& rows = impl_->weight[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const WeightEntry& r) { return r.id == id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "weight entry not found");
@@ -925,6 +1074,7 @@ Result<BodyEntry> Engine::log_body_measurement(const UserId& user_id, BodyKind k
                                                std::optional<LengthUnit> unit,
                                                std::optional<std::string> logged_at) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         LengthUnit u = pick_length_write_unit(unit, profile.length_unit);
         int mm = assert_plausible_length(kind, value, u);
@@ -943,6 +1093,7 @@ Result<BodyEntry> Engine::log_body_measurement(const UserId& user_id, BodyKind k
 
 Result<std::vector<BodyEntry>> Engine::get_body_measurements(const UserId& user_id, std::optional<BodyKind> kind) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         std::vector<BodyEntry> out;
         for (const auto& row : impl_->body[user_id]) {
@@ -955,6 +1106,7 @@ Result<std::vector<BodyEntry>> Engine::get_body_measurements(const UserId& user_
 Result<BodyEntry> Engine::update_body_measurement(const UserId& user_id, const Id& id, double value,
                                                   std::optional<LengthUnit> unit) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         auto& rows = impl_->body[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const BodyEntry& r) { return r.id == id; });
@@ -969,6 +1121,7 @@ Result<BodyEntry> Engine::update_body_measurement(const UserId& user_id, const I
 
 Result<void> Engine::delete_body_measurement(const UserId& user_id, const Id& id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto& rows = impl_->body[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const BodyEntry& r) { return r.id == id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "body measurement not found");
@@ -980,6 +1133,7 @@ Result<void> Engine::delete_body_measurement(const UserId& user_id, const Id& id
 Result<ActivityEntry> Engine::log_active_calories(const UserId& user_id, int kcal, std::optional<std::string> note,
                                                   std::optional<std::string> logged_at) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         if (kcal < kActiveKcalMin || kcal > kActiveKcalMax) invalid("kcal is out of range");
         std::string when = resolve_manual_time(logged_at, profile, *impl_->clock);
@@ -1002,6 +1156,7 @@ Result<ActivityEntry> Engine::log_active_calories(const UserId& user_id, int kca
 
 Result<std::vector<ActivityEntry>> Engine::get_active_calories(const UserId& user_id, std::string_view date) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(date);
         std::vector<ActivityEntry> out;
@@ -1014,6 +1169,7 @@ Result<std::vector<ActivityEntry>> Engine::get_active_calories(const UserId& use
 
 Result<void> Engine::delete_active_calories(const UserId& user_id, const Id& id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto& rows = impl_->activity[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const ActivityEntry& r) { return r.id == id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "activity entry not found");
@@ -1024,6 +1180,7 @@ Result<void> Engine::delete_active_calories(const UserId& user_id, const Id& id)
 
 Result<SleepEntry> Engine::log_sleep(const UserId& user_id, const SleepInput& input) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         SleepInput resolved = input;
         if (resolved.bed_time) {
@@ -1070,6 +1227,7 @@ Result<SleepEntry> Engine::log_sleep(const UserId& user_id, const SleepInput& in
 Result<std::vector<SleepEntry>> Engine::get_sleep(const UserId& user_id, std::string_view start,
                                                   std::string_view end) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         require_calendar(start);
         require_calendar(end);
@@ -1084,6 +1242,7 @@ Result<std::vector<SleepEntry>> Engine::get_sleep(const UserId& user_id, std::st
 
 Result<void> Engine::delete_sleep(const UserId& user_id, const Id& id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto& rows = impl_->sleep[user_id];
         auto it = std::find_if(rows.begin(), rows.end(), [&](const SleepEntry& r) { return r.id == id; });
         if (it == rows.end()) fail(ErrorCode::not_found, "sleep entry not found");
@@ -1094,6 +1253,7 @@ Result<void> Engine::delete_sleep(const UserId& user_id, const Id& id) {
 
 Result<Goals> Engine::set_nutrition_goals(const UserId& user_id, const Goals& goals) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         impl_->goals[user_id] = goals;
         impl_->goal_history[user_id].push_back({today_of(profile, *impl_->clock), goals});
@@ -1103,6 +1263,7 @@ Result<Goals> Engine::set_nutrition_goals(const UserId& user_id, const Goals& go
 
 Result<Goals> Engine::get_nutrition_goals(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         unwrap(ensure_profile(user_id));
         auto it = impl_->goals.find(user_id);
         if (it == impl_->goals.end()) return Result<Goals>::success(Goals{});
@@ -1112,6 +1273,7 @@ Result<Goals> Engine::get_nutrition_goals(const UserId& user_id) {
 
 Result<GoalProgress> Engine::get_goal_progress(const UserId& user_id, std::optional<std::string> date) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         std::string day = date.value_or(today_of(profile, *impl_->clock));
         require_calendar(day);
@@ -1144,6 +1306,7 @@ Result<GoalProgress> Engine::get_goal_progress(const UserId& user_id, std::optio
 Result<NutritionSummary> Engine::get_nutrition_summary(const UserId& user_id, std::string_view start,
                                                        std::string_view end) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         require_calendar(start);
         require_calendar(end);
@@ -1156,6 +1319,7 @@ Result<NutritionSummary> Engine::get_nutrition_summary(const UserId& user_id, st
 
 Result<Digest> Engine::get_digest(const UserId& user_id, std::string_view period) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         std::string today = today_of(profile, *impl_->clock);
         std::string start = today;
@@ -1188,6 +1352,7 @@ Result<Digest> Engine::get_digest(const UserId& user_id, std::string_view period
 
 Result<Trends> Engine::get_trends(const UserId& user_id, int days) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         if (days < 1 || days > kSummaryRangeMaxDays) invalid("trend window is out of range");
         std::string end = today_of(profile, *impl_->clock);
@@ -1200,6 +1365,7 @@ Result<Trends> Engine::get_trends(const UserId& user_id, int days) {
 
 Result<std::vector<MealPattern>> Engine::get_meal_patterns(const UserId& user_id, int days) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         if (days < 1 || days > kSummaryRangeMaxDays) invalid("pattern window is out of range");
         std::string end = today_of(profile, *impl_->clock);
@@ -1212,6 +1378,7 @@ Result<std::vector<MealPattern>> Engine::get_meal_patterns(const UserId& user_id
 
 Result<ImportResult> Engine::bulk_import_meals(const UserId& user_id, const std::vector<ImportRow>& rows) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = unwrap(ensure_profile(user_id));
         if (rows.size() > static_cast<std::size_t>(kMaxImportRows)) invalid("import row cap exceeded");
         ImportResult result;
@@ -1280,6 +1447,7 @@ Result<ImportResult> Engine::bulk_import_meals(const UserId& user_id, const std:
 
 Result<ExportBundle> Engine::export_all_data(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         auto profile = get_profile(user_id);
         if (!profile.ok()) return Result<ExportBundle>::failure(profile.error());
         ExportBundle out;
@@ -1300,6 +1468,7 @@ Result<ExportBundle> Engine::export_all_data(const UserId& user_id) {
 
 Result<void> Engine::delete_account(const UserId& user_id) {
     return guarded([&] {
+        PersistScope sync(*impl_, user_id);
         if (impl_->profiles.find(user_id) == impl_->profiles.end()) {
             fail(ErrorCode::not_found, "profile not found");
         }
@@ -1319,6 +1488,11 @@ Result<void> Engine::delete_account(const UserId& user_id) {
                                                 return f.owner_id && *f.owner_id == user_id;
                                             }),
                              impl_->catalog.end());
+        if (impl_->pg) {
+            impl_->pg->delete_user(user_id);
+            impl_->sync_user.clear();
+            impl_->catalog_dirty = true;
+        }
         return Result<void>::success();
     });
 }
