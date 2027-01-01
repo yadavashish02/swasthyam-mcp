@@ -235,4 +235,473 @@ describe("OAuth flow", () => {
     assert.notEqual(token.status, 200);
     assert.equal(app.stored().accessTokenHashes.length, hashesBefore);
   });
+
+  test("a failed PKCE check does not burn the authorization code", async () => {
+    const app = oauth();
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const approve = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(page.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const code = new URL(header(approve.headers, "location") ?? "", BASE).searchParams.get("code");
+    assert.ok(code);
+    const failed = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code!,
+        redirect_uri: CALLBACK,
+        client_id: clientId,
+        code_verifier: "b".repeat(43),
+      }).toString(),
+    });
+    assert.notEqual(failed.status, 200);
+    const token = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code!,
+        redirect_uri: CALLBACK,
+        client_id: clientId,
+        code_verifier: VERIFIER,
+      }).toString(),
+    });
+    assert.equal(token.status, 200);
+  });
+
+  test("replaying a used authorization code revokes the tokens it issued", async () => {
+    const app = oauth();
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const approve = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(page.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const code = new URL(header(approve.headers, "location") ?? "", BASE).searchParams.get("code");
+    assert.ok(code);
+    const tokenBody = new URLSearchParams({
+      grant_type: "authorization_code",
+      code: code!,
+      redirect_uri: CALLBACK,
+      client_id: clientId,
+      code_verifier: VERIFIER,
+    }).toString();
+    const token = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: tokenBody,
+    });
+    assert.equal(token.status, 200);
+    const issued = token.body as { access_token: string; refresh_token: string };
+    const replay = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: tokenBody,
+    });
+    assert.notEqual(replay.status, 200);
+    const stored = app.stored();
+    assert.equal(stored.accessTokenHashes.includes(hashSecret(issued.access_token)), false);
+    assert.equal(stored.refreshTokenHashes.includes(hashSecret(issued.refresh_token)), false);
+  });
+
+  test("a public client may refresh with the refresh token alone", async () => {
+    const app = oauth();
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const approve = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(page.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const code = new URL(header(approve.headers, "location") ?? "", BASE).searchParams.get("code");
+    const token = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code!,
+        redirect_uri: CALLBACK,
+        client_id: clientId,
+        code_verifier: VERIFIER,
+      }).toString(),
+    });
+    const issued = token.body as { refresh_token: string };
+    const refreshed = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: issued.refresh_token,
+      }).toString(),
+    });
+    assert.equal(refreshed.status, 200);
+    assert.ok((refreshed.body as { access_token: string }).access_token);
+  });
+
+  test("a confidential client must authenticate and match client_id to refresh", async () => {
+    const app = oauth();
+    const created = await app.handle({
+      method: "POST",
+      url: `${BASE}/register`,
+      headers: { "content-type": "application/json" },
+      body: {
+        redirect_uris: [CALLBACK],
+        token_endpoint_auth_method: "client_secret_post",
+      },
+    });
+    const registered = created.body as { client_id: string; client_secret: string };
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(registered.client_id),
+      headers: {},
+    });
+    const approve = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(page.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const code = new URL(header(approve.headers, "location") ?? "", BASE).searchParams.get("code");
+    const token = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code!,
+        redirect_uri: CALLBACK,
+        client_id: registered.client_id,
+        client_secret: registered.client_secret,
+        code_verifier: VERIFIER,
+      }).toString(),
+    });
+    assert.equal(token.status, 200);
+    const issued = token.body as { refresh_token: string };
+
+    const missingSecret = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: issued.refresh_token,
+        client_id: registered.client_id,
+      }).toString(),
+    });
+    assert.equal(missingSecret.status, 401);
+
+    const other = await app.handle({
+      method: "POST",
+      url: `${BASE}/register`,
+      headers: { "content-type": "application/json" },
+      body: {
+        redirect_uris: [CALLBACK],
+        token_endpoint_auth_method: "client_secret_post",
+      },
+    });
+    const otherClient = other.body as { client_id: string; client_secret: string };
+    const mismatched = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: issued.refresh_token,
+        client_id: otherClient.client_id,
+        client_secret: otherClient.client_secret,
+      }).toString(),
+    });
+    assert.notEqual(mismatched.status, 200);
+
+    const refreshed = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: issued.refresh_token,
+        client_id: registered.client_id,
+        client_secret: registered.client_secret,
+      }).toString(),
+    });
+    assert.equal(refreshed.status, 200);
+  });
+
+  test("replaying a rotated refresh token revokes descendant tokens", async () => {
+    const app = oauth();
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const approve = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(page.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const code = new URL(header(approve.headers, "location") ?? "", BASE).searchParams.get("code");
+    const token = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code!,
+        redirect_uri: CALLBACK,
+        client_id: clientId,
+        code_verifier: VERIFIER,
+      }).toString(),
+    });
+    const first = token.body as { access_token: string; refresh_token: string };
+    const refreshed = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: first.refresh_token,
+      }).toString(),
+    });
+    assert.equal(refreshed.status, 200);
+    const second = refreshed.body as { access_token: string; refresh_token: string };
+    const replay = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: first.refresh_token,
+      }).toString(),
+    });
+    assert.notEqual(replay.status, 200);
+    const stored = app.stored();
+    assert.equal(stored.accessTokenHashes.includes(hashSecret(first.access_token)), false);
+    assert.equal(stored.accessTokenHashes.includes(hashSecret(second.access_token)), false);
+    assert.equal(stored.refreshTokenHashes.includes(hashSecret(second.refresh_token)), false);
+  });
+
+  test("client_secret_basic reads Authorization and client_secret_post reads the form body", async () => {
+    const app = oauth();
+    const basicCreated = await app.handle({
+      method: "POST",
+      url: `${BASE}/register`,
+      headers: { "content-type": "application/json" },
+      body: {
+        redirect_uris: [CALLBACK],
+        token_endpoint_auth_method: "client_secret_basic",
+      },
+    });
+    const basicClient = basicCreated.body as { client_id: string; client_secret: string };
+    const basicPage = await app.handle({
+      method: "GET",
+      url: authorizeUrl(basicClient.client_id),
+      headers: {},
+    });
+    const basicApprove = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(basicPage.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const basicCode = new URL(header(basicApprove.headers, "location") ?? "", BASE).searchParams.get("code");
+    const basicHeader = `Basic ${Buffer.from(`${basicClient.client_id}:${basicClient.client_secret}`).toString("base64")}`;
+    const fromBody = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: basicCode!,
+        redirect_uri: CALLBACK,
+        client_id: basicClient.client_id,
+        client_secret: basicClient.client_secret,
+        code_verifier: VERIFIER,
+      }).toString(),
+    });
+    assert.equal(fromBody.status, 401);
+    const fromBasic = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: basicHeader,
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: basicCode!,
+        redirect_uri: CALLBACK,
+        code_verifier: VERIFIER,
+      }).toString(),
+    });
+    assert.equal(fromBasic.status, 200);
+
+    const postCreated = await app.handle({
+      method: "POST",
+      url: `${BASE}/register`,
+      headers: { "content-type": "application/json" },
+      body: {
+        redirect_uris: [CALLBACK],
+        token_endpoint_auth_method: "client_secret_post",
+      },
+    });
+    const postClient = postCreated.body as { client_id: string; client_secret: string };
+    const postPage = await app.handle({
+      method: "GET",
+      url: authorizeUrl(postClient.client_id),
+      headers: {},
+    });
+    const postApprove = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(postPage.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const postCode = new URL(header(postApprove.headers, "location") ?? "", BASE).searchParams.get("code");
+    const postFromBasic = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: `Basic ${Buffer.from(`${postClient.client_id}:${postClient.client_secret}`).toString("base64")}`,
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: postCode!,
+        redirect_uri: CALLBACK,
+        client_id: postClient.client_id,
+        code_verifier: VERIFIER,
+      }).toString(),
+    });
+    assert.equal(postFromBasic.status, 401);
+    const postFromBody = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: postCode!,
+        redirect_uri: CALLBACK,
+        client_id: postClient.client_id,
+        client_secret: postClient.client_secret,
+        code_verifier: VERIFIER,
+      }).toString(),
+    });
+    assert.equal(postFromBody.status, 200);
+  });
+
+  test("overlapping approve requests mint only one authorization code", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = 0;
+    const app = createOAuthApp({
+      baseUrl: BASE,
+      signIn: async (email, password) => {
+        started += 1;
+        await gate;
+        return email === "a@example.com" && password === "pw" ? "user-a" : null;
+      },
+    });
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const sessionId = sessionIdFrom(page.body);
+    const body = new URLSearchParams({
+      session_id: sessionId,
+      email: "a@example.com",
+      password: "pw",
+      action: "approve",
+    }).toString();
+    const first = app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+    });
+    while (started === 0) await Promise.resolve();
+    const secondResult = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+    });
+    assert.notEqual(secondResult.status, 302);
+    release();
+    const firstResult = await first;
+    assert.equal(firstResult.status, 302);
+    assert.equal(started, 1);
+    assert.equal(app.stored().authCodeHashes.length, 1);
+  });
 });

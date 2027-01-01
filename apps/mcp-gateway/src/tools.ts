@@ -6,12 +6,13 @@ import {
   activityIdInput,
   bodyIdInput,
   bulkImportMealsInput,
+  confirmPlannedMealInput,
   deleteAccountInput,
   deleteMealInput,
+  digestInput,
   getFoodMacrosInput,
   getMealsByDateInput,
   getMealsByDateRangeInput,
-  insightRangeInput,
   logActivityInput,
   logBodyInput,
   logMealInput,
@@ -20,7 +21,9 @@ import {
   logWaterInput,
   logWeightInput,
   lookupBarcodeInput,
+  mealPatternsInput,
   mealPlanRangeInput,
+  nutritionSummaryInput,
   planMealInput,
   plannedMealIdInput,
   saveMealInput,
@@ -36,7 +39,9 @@ import {
   setWeightUnitInput,
   sleepIdInput,
   sleepQueryInput,
+  trendsInput,
   updateMealInput,
+  updatePlannedMealInput,
   waterDateInput,
   waterIdInput,
   weightDateInput,
@@ -124,12 +129,29 @@ function mealView(value: unknown): MealView | null {
   };
 }
 
+function stripAlcohol(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripAlcohol);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "alcohol_g") continue;
+      out[key] = stripAlcohol(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+function structuredFor(data: unknown, ctx: ToolContext): unknown {
+  return ctx.alcoholTracking ? data : stripAlcohol(data);
+}
+
 function resultFrom(data: unknown, ctx: ToolContext): ToolResult {
   const meal = mealView(data);
   if (meal) {
     return {
       text: formatMeal(meal, { alcoholTracking: ctx.alcoholTracking }),
-      structuredContent: data,
+      structuredContent: structuredFor(data, ctx),
     };
   }
   if (Array.isArray(data)) {
@@ -137,12 +159,24 @@ function resultFrom(data: unknown, ctx: ToolContext): ToolResult {
       const view = mealView(entry);
       return view ? formatMeal(view, { alcoholTracking: ctx.alcoholTracking }) : JSON.stringify(entry);
     });
-    return { text: lines.join("\n") || "[]", structuredContent: data };
+    return { text: lines.join("\n") || "[]", structuredContent: structuredFor(data, ctx) };
   }
   return {
     text: typeof data === "string" ? data : JSON.stringify(data ?? {}),
-    structuredContent: data,
+    structuredContent: structuredFor(data, ctx),
   };
+}
+
+function rejectIgnoredOnly(
+  parsed: Record<string, unknown>,
+  understood: string[],
+  ignored: string[],
+): void {
+  const hasUnderstood = understood.some((key) => parsed[key] !== undefined);
+  const hasIgnored = ignored.some((key) => parsed[key] !== undefined);
+  if (!hasUnderstood && hasIgnored) {
+    throw new ToolError(`this tool accepts ${understood.join(", ")}`);
+  }
 }
 
 async function backendCall(
@@ -246,12 +280,12 @@ export async function callTool(
         );
       }
       case "confirm_planned_meal": {
-        const parsed = asRecord(parseOrThrow(plannedMealIdInput, input));
+        const parsed = asRecord(parseOrThrow(confirmPlannedMealInput, input));
         const id = firstId(parsed, ["planned_meal_id", "plan_id", "id"]);
         return await backendCall(ctx, "POST", `/v1/plans/${encode(id)}/confirm`, omitUndefined(parsed));
       }
       case "update_planned_meal": {
-        const parsed = asRecord(parseOrThrow(plannedMealIdInput, input));
+        const parsed = asRecord(parseOrThrow(updatePlannedMealInput, input));
         const id = firstId(parsed, ["planned_meal_id", "plan_id", "id"]);
         return await backendCall(ctx, "PATCH", `/v1/plans/${encode(id)}`, omitUndefined(parsed));
       }
@@ -406,7 +440,8 @@ export async function callTool(
       case "get_goal_progress":
         return await backendCall(ctx, "GET", "/v1/goals/progress");
       case "get_nutrition_summary": {
-        const parsed = asRecord(parseOrThrow(insightRangeInput, input));
+        const parsed = asRecord(parseOrThrow(nutritionSummaryInput, input));
+        rejectIgnoredOnly(parsed, ["start_date", "end_date"], ["days"]);
         return await backendCall(
           ctx,
           "GET",
@@ -416,10 +451,20 @@ export async function callTool(
           })}`,
         );
       }
-      case "get_digest":
-        return await backendCall(ctx, "GET", "/v1/digest");
+      case "get_digest": {
+        const parsed = asRecord(parseOrThrow(digestInput, input));
+        rejectIgnoredOnly(parsed, ["period"], ["start_date", "end_date", "days"]);
+        return await backendCall(
+          ctx,
+          "GET",
+          `/v1/digest${query({
+            period: parsed.period ? String(parsed.period) : undefined,
+          })}`,
+        );
+      }
       case "get_trends": {
-        const parsed = asRecord(parseOrThrow(insightRangeInput, input));
+        const parsed = asRecord(parseOrThrow(trendsInput, input));
+        rejectIgnoredOnly(parsed, ["days"], ["start_date", "end_date"]);
         return await backendCall(
           ctx,
           "GET",
@@ -428,8 +473,17 @@ export async function callTool(
           })}`,
         );
       }
-      case "get_meal_patterns":
-        return await backendCall(ctx, "GET", "/v1/meal-patterns");
+      case "get_meal_patterns": {
+        const parsed = asRecord(parseOrThrow(mealPatternsInput, input));
+        rejectIgnoredOnly(parsed, ["days"], ["start_date", "end_date"]);
+        return await backendCall(
+          ctx,
+          "GET",
+          `/v1/meal-patterns${query({
+            days: parsed.days !== undefined ? String(parsed.days) : undefined,
+          })}`,
+        );
+      }
       case "set_language": {
         const parsed = parseOrThrow(setLanguageInput, input);
         return await backendCall(ctx, "POST", "/v1/profile/language", omitUndefined(parsed));
@@ -441,7 +495,10 @@ export async function callTool(
       case "export_all_data":
         return await backendCall(ctx, "GET", "/v1/export");
       case "delete_account": {
-        parseOrThrow(deleteAccountInput, input);
+        const parsed = asRecord(parseOrThrow(deleteAccountInput, input));
+        if (parsed.confirm !== true) {
+          throw new ToolError("confirm must be true");
+        }
         return await backendCall(ctx, "DELETE", "/v1/account");
       }
       default:

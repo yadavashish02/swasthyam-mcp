@@ -5,15 +5,19 @@ import {
   blankAsAbsent,
   blankStringAsAbsent,
   bulkImportMealsInput,
+  confirmPlannedMealInput,
+  deleteAccountInput,
   getFoodMacrosInput,
   logMealInput,
   logWaterInput,
   lookupBarcodeInput,
   optionalNutrientFields,
+  plannedMealIdInput,
   searchFoodsInput,
   setNutritionGoalsInput,
   setTimezoneInput,
   updateMealInput,
+  updatePlannedMealInput,
 } from "../src/schemas.js";
 import { assertRefused } from "./helpers.js";
 
@@ -165,6 +169,37 @@ describe("tool input schemas", () => {
   test("set_timezone requires an IANA timezone", () => {
     assert.equal(setTimezoneInput.parse({ timezone: "Asia/Kolkata" }).timezone, "Asia/Kolkata");
     assertRefused(() => setTimezoneInput.parse({}));
+  });
+
+  test("update_planned_meal keeps meal fields and confirm_planned_meal keeps logged_at", () => {
+    const updated = updatePlannedMealInput.parse({
+      planned_meal_id: "plan-1",
+      description: "dal",
+      planned_for: "2026-03-16",
+      meal_type: "lunch",
+      notes: "less oil",
+    });
+    assert.equal(updated.description, "dal");
+    assert.equal(updated.planned_for, "2026-03-16");
+    assert.equal(updated.meal_type, "lunch");
+    assert.equal(updated.notes, "less oil");
+    const confirmed = confirmPlannedMealInput.parse({
+      planned_meal_id: "plan-1",
+      logged_at: "2026-03-16T12:00:00Z",
+    });
+    assert.equal(confirmed.logged_at, "2026-03-16T12:00:00Z");
+    const deleted = plannedMealIdInput.parse({
+      planned_meal_id: "plan-1",
+      description: "dal",
+    });
+    assert.equal(deleted.planned_meal_id, "plan-1");
+    assert.equal((deleted as { description?: string }).description, undefined);
+  });
+
+  test("delete_account requires confirm true", () => {
+    assert.equal(deleteAccountInput.parse({ confirm: true }).confirm, true);
+    assertRefused(() => deleteAccountInput.parse({}));
+    assertRefused(() => deleteAccountInput.parse({ confirm: false }));
   });
 
   test("optional nutrient fields are the ones a blank must not turn into 0", () => {

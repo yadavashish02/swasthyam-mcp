@@ -176,7 +176,8 @@ describe("MCP gateway", () => {
       },
     });
     assert.equal(res.status, 200);
-    assert.deepEqual(seen, ["user-a"]);
+    assert.ok(seen.length >= 1);
+    assert.ok(seen.every((id) => id === "user-a"));
   });
 
   test("discovery documents are served without a bearer token", async () => {
@@ -217,5 +218,134 @@ describe("MCP gateway", () => {
       });
       assert.equal(res.status, 200, path);
     }
+  });
+
+  test("ping returns a JSON-RPC result", async () => {
+    const app = gateway("valid");
+    const res = await app.handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: { jsonrpc: "2.0", id: 7, method: "ping" },
+    });
+    assert.equal(res.status, 200);
+    const body = res.body as { id: number; result: unknown; error?: unknown };
+    assert.equal(body.id, 7);
+    assert.deepEqual(body.result, {});
+    assert.equal(body.error, undefined);
+  });
+
+  test("notifications/initialized and other notifications return 202 with an empty body", async () => {
+    const app = gateway("valid");
+    for (const method of ["notifications/initialized", "notifications/cancelled"]) {
+      const res = await app.handle({
+        method: "POST",
+        url: "https://swasthyam.example/mcp",
+        headers: {
+          authorization: "Bearer tok",
+          "content-type": "application/json",
+        },
+        body: { jsonrpc: "2.0", method },
+      });
+      assert.equal(res.status, 202, method);
+      assert.equal(res.body, null, method);
+    }
+  });
+
+  test("tools/list publishes JSON Schema with the fields callTool parses", async () => {
+    const app = gateway("valid");
+    const res = await app.handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    });
+    assert.equal(res.status, 200);
+    const tools = (res.body as { result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> } })
+      .result.tools;
+    const logMeal = tools.find((tool) => tool.name === "log_meal");
+    const updatePlan = tools.find((tool) => tool.name === "update_planned_meal");
+    const deleteAccount = tools.find((tool) => tool.name === "delete_account");
+    assert.ok(logMeal);
+    assert.ok(updatePlan);
+    assert.ok(deleteAccount);
+    assert.equal(logMeal!.inputSchema.type, "object");
+    assert.ok(((logMeal!.inputSchema.required as string[]) ?? []).includes("description"));
+    assert.ok("calories" in ((logMeal!.inputSchema.properties as Record<string, unknown>) ?? {}));
+    const planProps = (updatePlan!.inputSchema.properties as Record<string, unknown>) ?? {};
+    for (const field of ["description", "planned_for", "meal_type", "notes", "planned_meal_id"]) {
+      assert.ok(field in planProps, field);
+    }
+    assert.ok(((deleteAccount!.inputSchema.required as string[]) ?? []).includes("confirm"));
+  });
+
+  test("tools/call loads alcohol_tracking from the profile before formatting", async () => {
+    const meal = {
+      id: "meal-1",
+      description: "beer",
+      calories: 150,
+      fiber_g: null,
+      alcohol_g: 14,
+    };
+    const makeApp = (alcoholTracking: boolean) =>
+      gateway("valid", async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/v1/profile") {
+          return new Response(JSON.stringify({ alcohol_tracking: alcoholTracking }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify(meal), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+
+    const hidden = await makeApp(false).handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_meals_today", arguments: {} },
+      },
+    });
+    const hiddenBody = hidden.body as {
+      result: { content: Array<{ text: string }>; structuredContent: { alcohol_g?: unknown } };
+    };
+    assert.equal(hiddenBody.result.content[0].text.includes("14"), false);
+    assert.equal(hiddenBody.result.structuredContent.alcohol_g, undefined);
+
+    const shown = await makeApp(true).handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_meals_today", arguments: {} },
+      },
+    });
+    const shownBody = shown.body as {
+      result: { content: Array<{ text: string }>; structuredContent: { alcohol_g?: unknown } };
+    };
+    assert.equal(shownBody.result.content[0].text.includes("14"), true);
+    assert.equal(shownBody.result.structuredContent.alcohol_g, 14);
   });
 });

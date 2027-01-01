@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { GatewayResponse } from "./gateway.js";
 import {
   isValidCodeChallenge,
@@ -52,6 +52,7 @@ type CodeRecord = {
   resource?: string;
   expiresAt: number;
   consumed: boolean;
+  familyId?: string;
 };
 
 type TokenRecord = {
@@ -59,6 +60,12 @@ type TokenRecord = {
   userId: string;
   clientId: string | null;
   expiresAt: number;
+  familyId: string;
+};
+
+type RotatedRefresh = {
+  hash: string;
+  familyId: string;
 };
 
 const SESSION_TTL_MS = 10 * 60 * 1000;
@@ -107,6 +114,34 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function hashesEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function parseBasicAuth(headerValue: string | undefined): { clientId: string; secret: string } | null {
+  if (!headerValue) return null;
+  const match = /^Basic\s+(\S+)$/i.exec(headerValue.trim());
+  if (!match) return null;
+  let decoded: string;
+  try {
+    decoded = Buffer.from(match[1]!, "base64").toString("utf8");
+  } catch {
+    return null;
+  }
+  const split = decoded.indexOf(":");
+  if (split < 0) return null;
+  try {
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, split)),
+      secret: decodeURIComponent(decoded.slice(split + 1)),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function loginPage(sessionId: string, error?: string): string {
   const message = error ? `<p>${error}</p>` : "";
   return `<!doctype html>
@@ -141,6 +176,7 @@ export function createOAuthApp(deps: { baseUrl: string; signIn: OAuthSignIn }): 
   const codes: CodeRecord[] = [];
   const accessTokens: TokenRecord[] = [];
   const refreshTokens: TokenRecord[] = [];
+  const rotatedRefreshTokens: RotatedRefresh[] = [];
   const clientSecretHashes: string[] = [];
 
   const stored = (): StoredOAuth => ({
@@ -258,8 +294,12 @@ export function createOAuthApp(deps: { baseUrl: string; signIn: OAuthSignIn }): 
           sessions.delete(sessionId);
           return json(400, { error: "session_expired" });
         }
+        sessions.delete(sessionId);
         const userId = await deps.signIn(email, password);
-        if (!userId) return html(400, loginPage(sessionId, "Sign-in failed"));
+        if (!userId) {
+          if (!sessions.has(sessionId)) sessions.set(sessionId, session);
+          return html(400, loginPage(sessionId, "Sign-in failed"));
+        }
 
         const code = newOpaqueToken();
         codes.push({
@@ -272,7 +312,6 @@ export function createOAuthApp(deps: { baseUrl: string; signIn: OAuthSignIn }): 
           expiresAt: Date.now() + CODE_TTL_MS,
           consumed: false,
         });
-        sessions.delete(sessionId);
         return redirect(
           authorizeRedirect(session.redirectUri, {
             code,
@@ -284,41 +323,61 @@ export function createOAuthApp(deps: { baseUrl: string; signIn: OAuthSignIn }): 
 
       if (method === "POST" && url.pathname === "/token") {
         const grantType = asString(body.grant_type);
+        const basic = parseBasicAuth(header(req.headers, "authorization"));
         if (grantType === "refresh_token") {
           const refresh = asString(body.refresh_token);
           if (!refresh) return json(400, { error: "invalid_request" });
           const hash = hashSecret(refresh);
+          const rotated = rotatedRefreshTokens.find((token) => token.hash === hash);
+          if (rotated) {
+            revokeFamily(rotated.familyId);
+            return json(400, { error: "invalid_grant" });
+          }
           const index = refreshTokens.findIndex((token) => token.hash === hash);
           if (index === -1) return json(400, { error: "invalid_grant" });
           const current = refreshTokens[index]!;
+          if (current.expiresAt < Date.now()) {
+            refreshTokens.splice(index, 1);
+            return json(400, { error: "invalid_grant" });
+          }
+          const presentedClientId = asString(body.client_id) ?? basic?.clientId;
+          if (current.clientId) {
+            const client = clients.get(current.clientId);
+            if (client?.secretHash) {
+              const auth = authenticateClient(client, body, basic, presentedClientId);
+              if (!auth.ok) return auth.response;
+              if (!presentedClientId || presentedClientId !== current.clientId) {
+                return json(400, { error: "invalid_grant" });
+              }
+            }
+          }
           refreshTokens.splice(index, 1);
-          if (current.expiresAt < Date.now()) return json(400, { error: "invalid_grant" });
-          return issueTokens(current.userId, current.clientId);
+          rotatedRefreshTokens.push({ hash: current.hash, familyId: current.familyId });
+          return issueTokens(current.userId, current.clientId, current.familyId);
         }
         if (grantType !== "authorization_code") {
           return json(400, { error: grantType ? "unsupported_grant_type" : "invalid_request" });
         }
 
         const code = asString(body.code);
-        const clientId = asString(body.client_id);
+        const clientId = asString(body.client_id) ?? basic?.clientId;
         const redirectUri = asString(body.redirect_uri);
         const verifier = asString(body.code_verifier);
         if (!code || !clientId) return json(400, { error: "invalid_request" });
         const client = clients.get(clientId);
         if (!client) return json(401, { error: "invalid_client" });
-        if (client.secretHash) {
-          const presented = asString(body.client_secret);
-          if (!presented || hashSecret(presented) !== client.secretHash) {
-            return json(401, { error: "invalid_client" });
-          }
-        }
+        const auth = authenticateClient(client, body, basic, clientId);
+        if (!auth.ok) return auth.response;
 
         const hash = hashSecret(code);
         const record = codes.find((entry) => entry.hash === hash);
-        if (!record || record.consumed || record.expiresAt < Date.now()) {
+        if (!record || record.expiresAt < Date.now()) {
           return json(400, { error: "invalid_grant" });
         }
-        record.consumed = true;
+        if (record.consumed) {
+          if (record.familyId) revokeFamily(record.familyId);
+          return json(400, { error: "invalid_grant" });
+        }
         if (record.clientId !== clientId) return json(400, { error: "invalid_grant" });
         if (!redirectUri || redirectUri !== record.redirectUri) {
           return json(400, { error: "invalid_grant" });
@@ -330,14 +389,54 @@ export function createOAuthApp(deps: { baseUrl: string; signIn: OAuthSignIn }): 
         if (resource && !resourceAllowed(resource, deps.baseUrl)) {
           return json(400, { error: "invalid_target" });
         }
-        return issueTokens(record.userId, clientId);
+        const familyId = randomUUID();
+        record.consumed = true;
+        record.familyId = familyId;
+        return issueTokens(record.userId, clientId, familyId);
       }
 
       return json(404, { error: "not_found" });
     },
   };
 
-  function issueTokens(userId: string, clientId: string | null): GatewayResponse {
+  function authenticateClient(
+    client: ClientRecord,
+    body: Record<string, unknown>,
+    basic: { clientId: string; secret: string } | null,
+    presentedClientId: string | undefined,
+  ): { ok: true } | { ok: false; response: GatewayResponse } {
+    if (!client.secretHash || client.authMethod === "none") return { ok: true };
+    if (presentedClientId && presentedClientId !== client.clientId) {
+      return { ok: false, response: json(401, { error: "invalid_client" }) };
+    }
+    let presented: string | undefined;
+    if (client.authMethod === "client_secret_basic") {
+      if (!basic || basic.clientId !== client.clientId) {
+        return { ok: false, response: json(401, { error: "invalid_client" }) };
+      }
+      presented = basic.secret;
+    } else {
+      presented = asString(body.client_secret);
+    }
+    if (!presented || !hashesEqual(hashSecret(presented), client.secretHash)) {
+      return { ok: false, response: json(401, { error: "invalid_client" }) };
+    }
+    return { ok: true };
+  }
+
+  function revokeFamily(familyId: string): void {
+    for (let i = accessTokens.length - 1; i >= 0; i -= 1) {
+      if (accessTokens[i]!.familyId === familyId) accessTokens.splice(i, 1);
+    }
+    for (let i = refreshTokens.length - 1; i >= 0; i -= 1) {
+      if (refreshTokens[i]!.familyId === familyId) refreshTokens.splice(i, 1);
+    }
+    for (let i = rotatedRefreshTokens.length - 1; i >= 0; i -= 1) {
+      if (rotatedRefreshTokens[i]!.familyId === familyId) rotatedRefreshTokens.splice(i, 1);
+    }
+  }
+
+  function issueTokens(userId: string, clientId: string | null, familyId: string): GatewayResponse {
     const access = newOpaqueToken();
     const refresh = newOpaqueToken();
     accessTokens.push({
@@ -345,12 +444,14 @@ export function createOAuthApp(deps: { baseUrl: string; signIn: OAuthSignIn }): 
       userId,
       clientId,
       expiresAt: Date.now() + ACCESS_TTL_MS,
+      familyId,
     });
     refreshTokens.push({
       hash: hashSecret(refresh),
       userId,
       clientId,
       expiresAt: Date.now() + REFRESH_TTL_MS,
+      familyId,
     });
     return json(200, {
       access_token: access,

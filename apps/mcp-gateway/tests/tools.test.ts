@@ -154,6 +154,115 @@ describe("tool handlers", () => {
     assert.equal(backend.calls[0].path, "/v1/water");
     assert.equal((backend.calls[0].body as { amount_ml: number }).amount_ml, 250);
   });
+
+  test("update_planned_meal forwards meal fields and confirm_planned_meal forwards logged_at", async () => {
+    const backend = recordingBackend();
+    await callTool(
+      "update_planned_meal",
+      {
+        planned_meal_id: "plan-1",
+        description: "dal",
+        planned_for: "2026-03-16",
+        meal_type: "lunch",
+        notes: "less oil",
+      },
+      ctx(backend.client),
+    );
+    await callTool(
+      "confirm_planned_meal",
+      { planned_meal_id: "plan-1", logged_at: "2026-03-16T12:00:00Z" },
+      ctx(backend.client),
+    );
+    await callTool("delete_planned_meal", { planned_meal_id: "plan-1" }, ctx(backend.client));
+    assert.equal(backend.calls[0].method, "PATCH");
+    assert.equal(backend.calls[0].path, "/v1/plans/plan-1");
+    assert.deepEqual(backend.calls[0].body, {
+      planned_meal_id: "plan-1",
+      description: "dal",
+      planned_for: "2026-03-16",
+      meal_type: "lunch",
+      notes: "less oil",
+    });
+    assert.equal(backend.calls[1].path, "/v1/plans/plan-1/confirm");
+    assert.equal((backend.calls[1].body as { logged_at: string }).logged_at, "2026-03-16T12:00:00Z");
+    assert.equal(backend.calls[2].method, "DELETE");
+    assert.equal(backend.calls[2].path, "/v1/plans/plan-1");
+  });
+
+  test("delete_account requires confirm true and does not call the backend otherwise", async () => {
+    const backend = recordingBackend();
+    for (const args of [{}, { confirm: false }]) {
+      let result;
+      try {
+        result = await callTool("delete_account", args, ctx(backend.client));
+      } catch (err) {
+        if (err instanceof NotImplementedError) throw err;
+        result = { isError: true, text: String(err) };
+      }
+      assert.equal(result.isError, true);
+    }
+    assert.equal(backend.calls.length, 0);
+    await callTool("delete_account", { confirm: true }, ctx(backend.client));
+    assert.equal(backend.calls.length, 1);
+    assert.equal(backend.calls[0].method, "DELETE");
+    assert.equal(backend.calls[0].path, "/v1/account");
+  });
+
+  test("insight tools forward the query names each backend route reads", async () => {
+    const backend = recordingBackend();
+    await callTool(
+      "get_nutrition_summary",
+      { start_date: "2026-03-01", end_date: "2026-03-15" },
+      ctx(backend.client),
+    );
+    await callTool("get_trends", { days: 7 }, ctx(backend.client));
+    await callTool("get_digest", { period: "today" }, ctx(backend.client));
+    await callTool("get_meal_patterns", { days: 7 }, ctx(backend.client));
+    const summary = new URL(backend.calls[0].path, "http://127.0.0.1");
+    assert.equal(summary.pathname, "/v1/summary");
+    assert.equal(summary.searchParams.get("start"), "2026-03-01");
+    assert.equal(summary.searchParams.get("end"), "2026-03-15");
+    const trends = new URL(backend.calls[1].path, "http://127.0.0.1");
+    assert.equal(trends.pathname, "/v1/trends");
+    assert.equal(trends.searchParams.get("days"), "7");
+    const digest = new URL(backend.calls[2].path, "http://127.0.0.1");
+    assert.equal(digest.pathname, "/v1/digest");
+    assert.equal(digest.searchParams.get("period"), "today");
+    const patterns = new URL(backend.calls[3].path, "http://127.0.0.1");
+    assert.equal(patterns.pathname, "/v1/meal-patterns");
+    assert.equal(patterns.searchParams.get("days"), "7");
+  });
+
+  test("insight tools refuse a call that supplies only fields the route ignores", async () => {
+    const backend = recordingBackend();
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["get_nutrition_summary", { days: 7 }],
+      ["get_trends", { start_date: "2026-03-01", end_date: "2026-03-15" }],
+      ["get_digest", { days: 7 }],
+      ["get_meal_patterns", { start_date: "2026-03-01" }],
+    ];
+    for (const [name, args] of cases) {
+      let result;
+      try {
+        result = await callTool(name, args, ctx(backend.client));
+      } catch (err) {
+        if (err instanceof NotImplementedError) throw err;
+        result = { isError: true, text: String(err) };
+      }
+      assert.equal(result.isError, true, name);
+    }
+    assert.equal(backend.calls.length, 0);
+  });
+
+  test("alcohol_g is removed from structuredContent when tracking is off", async () => {
+    const backend = recordingBackend();
+    const hidden = await callTool("get_meals_today", {}, ctx(backend.client, false));
+    const shown = await callTool("get_meals_today", {}, ctx(backend.client, true));
+    assert.equal(hidden.text.includes("14"), false);
+    assert.equal((hidden.structuredContent as { alcohol_g?: unknown }).alcohol_g, undefined);
+    assert.equal(shown.text.includes("14"), true);
+    assert.equal((shown.structuredContent as { alcohol_g?: unknown }).alcohol_g, 14);
+  });
 });
 
 describe("formatters", () => {

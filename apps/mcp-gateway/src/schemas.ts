@@ -222,6 +222,15 @@ export const plannedMealIdInput = z.object({
   plan_id: z.string().min(1).optional(),
   id: z.string().min(1).optional(),
 });
+export const updatePlannedMealInput = plannedMealIdInput.extend({
+  description: z.string().min(1).optional(),
+  planned_for: z.string().min(1).optional(),
+  meal_type: z.string().optional(),
+  notes: z.string().optional(),
+});
+export const confirmPlannedMealInput = plannedMealIdInput.extend({
+  logged_at: z.string().optional(),
+});
 export const waterDateInput = z.object({ date: z.string().min(1) });
 export const waterIdInput = z.object({
   water_id: z.string().min(1).optional(),
@@ -300,11 +309,32 @@ export const insightRangeInput = z.object({
   end_date: z.string().min(1).optional(),
   days: z.coerce.number().positive().optional(),
 });
+export const nutritionSummaryInput = z.object({
+  start_date: z.string().min(1).optional(),
+  end_date: z.string().min(1).optional(),
+  days: z.coerce.number().positive().optional(),
+});
+export const trendsInput = z.object({
+  days: z.coerce.number().positive().optional(),
+  start_date: z.string().min(1).optional(),
+  end_date: z.string().min(1).optional(),
+});
+export const digestInput = z.object({
+  period: z.string().min(1).optional(),
+  start_date: z.string().min(1).optional(),
+  end_date: z.string().min(1).optional(),
+  days: z.coerce.number().positive().optional(),
+});
+export const mealPatternsInput = z.object({
+  days: z.coerce.number().positive().optional(),
+  start_date: z.string().min(1).optional(),
+  end_date: z.string().min(1).optional(),
+});
 export const setLanguageInput = z.object({ language: z.string().min(1) });
 export const setAlcoholTrackingInput = z.object({
   enabled: z.boolean().optional(),
   alcohol_tracking: z.boolean().optional(),
 });
 export const deleteAccountInput = z.object({
-  confirm: z.boolean().optional(),
+  confirm: z.literal(true),
 });

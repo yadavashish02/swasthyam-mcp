@@ -8,6 +8,7 @@ import {
 } from "./discovery.js";
 import { userIdFromAuth } from "./identity.js";
 import { parseToolGroups, toolsForSelection } from "./tool-groups.js";
+import { inputSchemaFor } from "./tool-schemas.js";
 import { callTool } from "./tools.js";
 
 export type TokenLookup =
@@ -171,15 +172,18 @@ export function createGateway(deps: GatewayDeps): {
           serverInfo: { name: "swasthyam-mcp", version: "0.1.0" },
         });
       }
-      if (method === "ping" || method === "notifications/initialized") {
+      if (method === "ping") {
         return rpcResult(id, {});
+      }
+      if (method.startsWith("notifications/")) {
+        return { status: 202, headers: {}, body: null };
       }
       if (method === "tools/list") {
         return rpcResult(id, {
           tools: toolsForSelection(selection.groups).map((name) => ({
             name,
             description: name,
-            inputSchema: { type: "object", additionalProperties: true },
+            inputSchema: inputSchemaFor(name),
           })),
         });
       }
@@ -196,10 +200,20 @@ export function createGateway(deps: GatewayDeps): {
             isError: true,
           });
         }
+        let alcoholTracking = false;
+        try {
+          const profile = await deps.backend.call(userId, "GET", "/v1/profile");
+          alcoholTracking =
+            !!profile &&
+            typeof profile === "object" &&
+            (profile as { alcohol_tracking?: unknown }).alcohol_tracking === true;
+        } catch {
+          alcoholTracking = false;
+        }
         const result = await callTool(name, args, {
           userId,
           backend: deps.backend,
-          alcoholTracking: false,
+          alcoholTracking,
         });
         return rpcResult(id, {
           content: [{ type: "text", text: result.text }],
