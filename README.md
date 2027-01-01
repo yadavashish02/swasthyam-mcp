@@ -23,8 +23,6 @@ TypeScript (`apps/mcp-gateway`) covers tool groups, input schemas, OAuth redirec
 - **Postgres:** user data and a local food catalog
 - **Food sources:** IFCT 2017, INDB, USDA FoodData Central, Open Food Facts
 
-See [docs/architecture.md](docs/architecture.md) for the full design.
-
 Photo search is intentionally left to the LLM: the model can read a plate, barcode, or label and then call the server with structured data.
 
 ## License
