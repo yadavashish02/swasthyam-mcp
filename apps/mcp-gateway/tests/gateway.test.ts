@@ -360,4 +360,150 @@ describe("MCP gateway", () => {
     assert.equal(shownBody.result.content[0].text.includes("14"), true);
     assert.equal(shownBody.result.structuredContent.alcohol_g, 14);
   });
+
+  test("a failed profile read fails tools/call instead of hiding alcohol", async () => {
+    const meal = {
+      id: "meal-1",
+      description: "beer",
+      calories: 150,
+      fiber_g: null,
+      alcohol_g: 14,
+    };
+    const app = gateway("valid", async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/profile") {
+        return new Response(JSON.stringify({ error: "profile unavailable" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(meal), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const res = await app.handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_meals_today", arguments: {} },
+      },
+    });
+    const body = res.body as {
+      id?: unknown;
+      error?: unknown;
+      result?: {
+        isError?: boolean;
+        content?: Array<{ text: string }>;
+        structuredContent?: { alcohol_g?: unknown; description?: unknown };
+      };
+    };
+    assert.equal(body.id, 1);
+    const failed = res.status !== 200 || !!body.error || body.result?.isError === true;
+    assert.equal(failed, true);
+    const text = body.result?.content?.[0]?.text ?? "";
+    const hidAlcohol =
+      body.result?.isError !== true &&
+      !body.error &&
+      res.status === 200 &&
+      body.result?.structuredContent?.description === "beer" &&
+      body.result?.structuredContent?.alcohol_g === undefined &&
+      !text.includes("14");
+    assert.equal(hidAlcohol, false);
+  });
+
+  test("a token-store outage echoes the JSON-RPC id and stays 503", async () => {
+    const app = gateway("unavailable");
+    const res = await app.handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    });
+    assert.equal(res.status, 503);
+    assert.ok(header(res.headers, "retry-after"));
+    assert.equal(header(res.headers, "www-authenticate"), undefined);
+    assert.equal((res.body as { id?: unknown }).id, 1);
+  });
+
+  test("a token-store outage without a request id keeps JSON-RPC id null", async () => {
+    const app = gateway("unavailable");
+    const res = await app.handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: { jsonrpc: "2.0", method: "notifications/initialized" },
+    });
+    assert.equal(res.status, 503);
+    assert.equal((res.body as { id?: unknown }).id, null);
+  });
+
+  test("a bad ?tools= request echoes the JSON-RPC id", async () => {
+    const app = gateway("valid");
+    const res = await app.handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp?tools=meals,photos",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    });
+    assert.equal(res.status, 400);
+    assert.equal((res.body as { id?: unknown }).id, 1);
+  });
+
+  test("export_all_data keeps alcohol when the profile loads with tracking off", async () => {
+    const exported = {
+      meals: [{ id: "meal-1", description: "beer", calories: 150, alcohol_g: 14 }],
+      saved_meals: [],
+    };
+    const app = gateway("valid", async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/profile") {
+        return new Response(JSON.stringify({ alcohol_tracking: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(exported), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const res = await app.handle({
+      method: "POST",
+      url: "https://swasthyam.example/mcp",
+      headers: {
+        authorization: "Bearer tok",
+        "content-type": "application/json",
+      },
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "export_all_data", arguments: {} },
+      },
+    });
+    assert.equal(res.status, 200);
+    const body = res.body as {
+      result: { isError?: boolean; content: Array<{ text: string }>; structuredContent: { meals: Array<{ alcohol_g?: unknown }> } };
+    };
+    assert.equal(body.result.isError, false);
+    assert.equal(body.result.content[0].text.includes("alcohol_g"), true);
+    assert.equal(body.result.structuredContent.meals[0]?.alcohol_g, 14);
+  });
 });

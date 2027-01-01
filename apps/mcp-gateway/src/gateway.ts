@@ -126,6 +126,10 @@ export function createGateway(deps: GatewayDeps): {
       const token = authHeader.slice(7).trim();
       if (!token) return unauthorized(deps.baseUrl);
 
+      const payload = parseBody(req.body);
+      const rpc = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+      const id = rpc.id ?? null;
+
       let lookup: TokenLookup;
       try {
         lookup = await deps.lookupToken(token);
@@ -138,7 +142,7 @@ export function createGateway(deps: GatewayDeps): {
           503,
           {
             jsonrpc: "2.0",
-            id: null,
+            id,
             error: { code: -32000, message: "Unable to verify token right now, retry shortly" },
           },
           { "retry-after": "5" },
@@ -154,15 +158,12 @@ export function createGateway(deps: GatewayDeps): {
       if (!selection.ok) {
         return json(400, {
           jsonrpc: "2.0",
-          id: null,
+          id,
           error: { code: -32602, message: selection.error },
         });
       }
 
       const allowed = new Set(toolsForSelection(selection.groups));
-      const payload = parseBody(req.body);
-      const rpc = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
-      const id = rpc.id ?? null;
       const method = typeof rpc.method === "string" ? rpc.method : "";
 
       if (method === "initialize") {
@@ -207,8 +208,12 @@ export function createGateway(deps: GatewayDeps): {
             !!profile &&
             typeof profile === "object" &&
             (profile as { alcohol_tracking?: unknown }).alcohol_tracking === true;
-        } catch {
-          alcoholTracking = false;
+        } catch (err) {
+          const text = err instanceof Error ? err.message : "Unable to load profile";
+          return rpcResult(id, {
+            content: [{ type: "text", text }],
+            isError: true,
+          });
         }
         const result = await callTool(name, args, {
           userId,

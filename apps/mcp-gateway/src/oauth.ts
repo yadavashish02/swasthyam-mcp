@@ -295,7 +295,13 @@ export function createOAuthApp(deps: { baseUrl: string; signIn: OAuthSignIn }): 
           return json(400, { error: "session_expired" });
         }
         sessions.delete(sessionId);
-        const userId = await deps.signIn(email, password);
+        let userId: string | null;
+        try {
+          userId = await deps.signIn(email, password);
+        } catch {
+          if (!sessions.has(sessionId)) sessions.set(sessionId, session);
+          return json(500, { error: "server_error" });
+        }
         if (!userId) {
           if (!sessions.has(sessionId)) sessions.set(sessionId, session);
           return html(400, loginPage(sessionId, "Sign-in failed"));
@@ -371,11 +377,14 @@ export function createOAuthApp(deps: { baseUrl: string; signIn: OAuthSignIn }): 
 
         const hash = hashSecret(code);
         const record = codes.find((entry) => entry.hash === hash);
-        if (!record || record.expiresAt < Date.now()) {
+        if (!record) {
           return json(400, { error: "invalid_grant" });
         }
         if (record.consumed) {
           if (record.familyId) revokeFamily(record.familyId);
+          return json(400, { error: "invalid_grant" });
+        }
+        if (record.expiresAt < Date.now()) {
           return json(400, { error: "invalid_grant" });
         }
         if (record.clientId !== clientId) return json(400, { error: "invalid_grant" });

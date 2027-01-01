@@ -704,4 +704,193 @@ describe("OAuth flow", () => {
     assert.equal(started, 1);
     assert.equal(app.stored().authCodeHashes.length, 1);
   });
+
+  test("replaying a consumed authorization code after expiry revokes the tokens it issued", async () => {
+    const app = oauth();
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const approve = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(page.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const code = new URL(header(approve.headers, "location") ?? "", BASE).searchParams.get("code");
+    assert.ok(code);
+    const tokenBody = new URLSearchParams({
+      grant_type: "authorization_code",
+      code: code!,
+      redirect_uri: CALLBACK,
+      client_id: clientId,
+      code_verifier: VERIFIER,
+    }).toString();
+    const token = await app.handle({
+      method: "POST",
+      url: `${BASE}/token`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: tokenBody,
+    });
+    assert.equal(token.status, 200);
+    const issued = token.body as { access_token: string; refresh_token: string };
+    const realNow = Date.now.bind(Date);
+    try {
+      Date.now = () => realNow() + 10 * 60 * 1000 + 1;
+      const replay = await app.handle({
+        method: "POST",
+        url: `${BASE}/token`,
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: tokenBody,
+      });
+      assert.notEqual(replay.status, 200);
+      assert.equal((replay.body as { error?: string }).error, "invalid_grant");
+    } finally {
+      Date.now = realNow;
+    }
+    const stored = app.stored();
+    assert.equal(stored.accessTokenHashes.includes(hashSecret(issued.access_token)), false);
+    assert.equal(stored.refreshTokenHashes.includes(hashSecret(issued.refresh_token)), false);
+  });
+
+  test("an expired unused authorization code returns invalid_grant and issues no tokens", async () => {
+    const app = oauth();
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const approve = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionIdFrom(page.body),
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    const code = new URL(header(approve.headers, "location") ?? "", BASE).searchParams.get("code");
+    assert.ok(code);
+    const realNow = Date.now.bind(Date);
+    try {
+      Date.now = () => realNow() + 10 * 60 * 1000 + 1;
+      const token = await app.handle({
+        method: "POST",
+        url: `${BASE}/token`,
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: code!,
+          redirect_uri: CALLBACK,
+          client_id: clientId,
+          code_verifier: VERIFIER,
+        }).toString(),
+      });
+      assert.notEqual(token.status, 200);
+      assert.equal((token.body as { error?: string }).error, "invalid_grant");
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(app.stored().accessTokenHashes.length, 0);
+    assert.equal(app.stored().refreshTokenHashes.length, 0);
+  });
+
+  test("a wrong password restores the login session and re-shows the form", async () => {
+    const app = oauth();
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const sessionId = sessionIdFrom(page.body);
+    const failed = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionId,
+        email: "a@example.com",
+        password: "wrong",
+        action: "approve",
+      }).toString(),
+    });
+    assert.equal(failed.status, 400);
+    assert.match(typeof failed.body === "string" ? failed.body : "", /Sign-in failed/);
+    assert.equal(sessionIdFrom(failed.body), sessionId);
+    const retry = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        session_id: sessionId,
+        email: "a@example.com",
+        password: "pw",
+        action: "approve",
+      }).toString(),
+    });
+    assert.equal(retry.status, 302);
+    assert.equal(app.stored().authCodeHashes.length, 1);
+  });
+
+  test("a thrown signIn restores the login session and handle resolves", async () => {
+    let attempts = 0;
+    const app = createOAuthApp({
+      baseUrl: BASE,
+      signIn: async (email, password) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("identity provider unavailable");
+        return email === "a@example.com" && password === "pw" ? "user-a" : null;
+      },
+    });
+    const created = await register(app);
+    const clientId = (created.body as { client_id: string }).client_id;
+    const page = await app.handle({
+      method: "GET",
+      url: authorizeUrl(clientId),
+      headers: {},
+    });
+    const sessionId = sessionIdFrom(page.body);
+    const body = new URLSearchParams({
+      session_id: sessionId,
+      email: "a@example.com",
+      password: "pw",
+      action: "approve",
+    }).toString();
+    let thrown;
+    try {
+      thrown = await app.handle({
+        method: "POST",
+        url: `${BASE}/approve`,
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body,
+      });
+    } catch (err) {
+      assert.fail(`handle() must resolve, threw ${err instanceof Error ? err.message : String(err)}`);
+    }
+    assert.ok(thrown);
+    assert.notEqual(thrown.status, 302);
+    const retry = await app.handle({
+      method: "POST",
+      url: `${BASE}/approve`,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+    });
+    assert.notEqual((retry.body as { error?: string } | null)?.error, "session_expired");
+    assert.equal(retry.status, 302);
+    assert.equal(app.stored().authCodeHashes.length, 1);
+  });
 });
