@@ -5,15 +5,22 @@ import {
   blankAsAbsent,
   blankStringAsAbsent,
   bulkImportMealsInput,
+  confirmPlannedMealInput,
+  deleteAccountInput,
   getFoodMacrosInput,
   logMealInput,
   logWaterInput,
   lookupBarcodeInput,
   optionalNutrientFields,
+  planMealInput,
+  plannedMealIdInput,
+  saveMealInput,
   searchFoodsInput,
   setNutritionGoalsInput,
   setTimezoneInput,
   updateMealInput,
+  updatePlannedMealInput,
+  updateSavedMealInput,
 } from "../src/schemas.js";
 import { assertRefused } from "./helpers.js";
 
@@ -95,6 +102,73 @@ describe("tool input schemas", () => {
     assert.equal(blankFiber.fiber_g, undefined);
   });
 
+  test("log_meal, save_meal, plan_meal, and update_meal refuse items beside meal totals or a meal-level food_ref", () => {
+    const item = {
+      name: "roti",
+      amount: 2,
+      unit: "roti",
+      calories: 240,
+      protein_g: 8,
+      carbs_g: 44,
+      fat_g: 4,
+    };
+    const foodRef = { source: "ifct", id: "ifct-atta", amount_g: 40 };
+    assertRefused(() =>
+      logMealInput.parse({
+        description: "thali",
+        items: [item],
+        calories: 240,
+        protein_g: 8,
+        carbs_g: 44,
+        fat_g: 4,
+      }),
+    );
+    assertRefused(() =>
+      logMealInput.parse({
+        description: "thali",
+        items: [item],
+        food_ref: foodRef,
+      }),
+    );
+    assertRefused(() =>
+      saveMealInput.parse({
+        name: "Thali",
+        description: "thali",
+        items: [item],
+        calories: 240,
+      }),
+    );
+    assertRefused(() =>
+      planMealInput.parse({
+        description: "thali",
+        planned_for: "2026-03-16",
+        items: [item],
+        food_ref: foodRef,
+      }),
+    );
+    assertRefused(() =>
+      updateMealInput.parse({
+        meal_id: "meal-1",
+        items: [item],
+        calories: 240,
+      }),
+    );
+    const itemsOnly = logMealInput.parse({ description: "thali", items: [item] });
+    assert.equal(itemsOnly.items.length, 1);
+    const totalsOnly = logMealInput.parse({
+      description: "dal chawal",
+      calories: 650,
+      protein_g: 22,
+      carbs_g: 90,
+      fat_g: 12,
+    });
+    assert.equal(totalsOnly.calories, 650);
+    const updateItems = updateMealInput.parse({ meal_id: "meal-1", items: [item] });
+    assert.equal(updateItems.items.length, 1);
+    const updateTotals = updateMealInput.parse({ meal_id: "meal-1", calories: 220 });
+    assert.equal(updateTotals.calories, 220);
+  });
+
   test("log_meal refuses a negative nutrient and drops a caller user_id", () => {
     assertRefused(() =>
       logMealInput.parse({
@@ -165,6 +239,53 @@ describe("tool input schemas", () => {
   test("set_timezone requires an IANA timezone", () => {
     assert.equal(setTimezoneInput.parse({ timezone: "Asia/Kolkata" }).timezone, "Asia/Kolkata");
     assertRefused(() => setTimezoneInput.parse({}));
+  });
+
+  test("update_planned_meal keeps meal fields and confirm_planned_meal keeps logged_at", () => {
+    const updated = updatePlannedMealInput.parse({
+      planned_meal_id: "plan-1",
+      description: "dal",
+      planned_for: "2026-03-16",
+      meal_type: "lunch",
+      notes: "less oil",
+    });
+    assert.equal(updated.description, "dal");
+    assert.equal(updated.planned_for, "2026-03-16");
+    assert.equal(updated.meal_type, "lunch");
+    assert.equal(updated.notes, "less oil");
+    const confirmed = confirmPlannedMealInput.parse({
+      planned_meal_id: "plan-1",
+      logged_at: "2026-03-16T12:00:00Z",
+    });
+    assert.equal(confirmed.logged_at, "2026-03-16T12:00:00Z");
+    const deleted = plannedMealIdInput.parse({
+      planned_meal_id: "plan-1",
+      description: "dal",
+    });
+    assert.equal(deleted.planned_meal_id, "plan-1");
+    assert.equal((deleted as { description?: string }).description, undefined);
+  });
+
+  test("update_saved_meal accepts a rename or replacement meal fields", () => {
+    const renamed = updateSavedMealInput.parse({ saved_meal_id: "saved-1", name: "Poha bowl" });
+    assert.equal(renamed.name, "Poha bowl");
+    const replaced = updateSavedMealInput.parse({
+      id: "saved-1",
+      description: "upma",
+      calories: 220,
+      protein_g: 6,
+      carbs_g: 40,
+      fat_g: 4,
+    });
+    assert.equal(replaced.calories, 220);
+    assertRefused(() => updateSavedMealInput.parse({ saved_meal_id: "saved-1", name: "" }));
+    assertRefused(() => updateSavedMealInput.parse({ name: "Poha bowl" }));
+  });
+
+  test("delete_account requires confirm true", () => {
+    assert.equal(deleteAccountInput.parse({ confirm: true }).confirm, true);
+    assertRefused(() => deleteAccountInput.parse({}));
+    assertRefused(() => deleteAccountInput.parse({ confirm: false }));
   });
 
   test("optional nutrient fields are the ones a blank must not turn into 0", () => {
