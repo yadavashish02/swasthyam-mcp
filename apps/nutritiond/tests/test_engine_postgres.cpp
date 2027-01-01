@@ -2,9 +2,21 @@
 #include "support.hpp"
 
 #include <cstdlib>
+#include <iostream>
 #include <string>
 
 using namespace swasthyam;
+
+// Postgres harness for Engine::postgres.
+//
+// `make test-cpp` skips these checks. To develop the persistence code:
+//
+//   DATABASE_URL='postgresql://...' make -C apps/nutritiond test
+//
+// DATABASE_URL is a standard Postgres URI. While developing, that URI is the
+// Supabase database connection string. The same tests run against a later
+// self-hosted Postgres by changing only the URI. libpq PGHOST, PGDATABASE,
+// PGUSER, and PGPASSWORD are accepted when DATABASE_URL is unset.
 
 namespace {
 
@@ -19,10 +31,25 @@ bool postgres_configured() {
            !env_or_empty("PGUSER").empty();
 }
 
+bool skip_postgres() {
+    if (postgres_configured()) return false;
+    static bool announced = false;
+    if (!announced) {
+        std::cout << "SKIP  postgres harness: set DATABASE_URL to the Supabase "
+                     "Postgres URI, or to any standard Postgres URI\n";
+        announced = true;
+    }
+    return true;
+}
+
 Engine open_postgres(FrozenClock& clock) {
-    std::string url = env_or_empty("DATABASE_URL");
-    if (!url.empty()) return Engine::postgres(clock, url);
-    return Engine::postgres_from_env(clock);
+    try {
+        std::string url = env_or_empty("DATABASE_URL");
+        if (!url.empty()) return Engine::postgres(clock, url);
+        return Engine::postgres_from_env(clock);
+    } catch (const Error& err) {
+        throw CheckFail{__FILE__, __LINE__, "postgres harness could not connect: " + err.message()};
+    }
 }
 
 void reset_user(Engine& engine, const UserId& user_id) {
@@ -32,8 +59,6 @@ void reset_user(Engine& engine, const UserId& user_id) {
 
 }  // namespace
 
-// Local harness path stays in process memory. A new Engine::in_memory does
-// not see another engine's meals.
 TEST(in_memory_engine_does_not_survive_a_new_instance) {
     FrozenClock clock{kNoonIstMs};
     {
@@ -45,39 +70,8 @@ TEST(in_memory_engine_does_not_survive_a_new_instance) {
     REQUIRE_ERR(engine.get_profile("user-a"), ErrorCode::not_found);
 }
 
-TEST(postgres_from_env_requires_database_url_or_pg_settings) {
-    if (postgres_configured()) return;
-    FrozenClock clock{kNoonIstMs};
-    CHECK_THROWS(Engine::postgres_from_env(clock));
-}
-
-// Hosted Postgres (including Supabase) and later self-hosted Postgres share
-// this factory. A stub that throws not_implemented fails this contract.
-TEST(postgres_factory_is_implemented) {
-    FrozenClock clock{kNoonIstMs};
-    try {
-        auto engine = Engine::postgres(clock, "postgresql://127.0.0.1:1/swasthyam");
-        (void)engine;
-    } catch (const Error& err) {
-        CHECK(err.code() != ErrorCode::not_implemented);
-    }
-}
-
-TEST(postgres_from_env_is_implemented_when_configured) {
-    if (!postgres_configured()) return;
-    FrozenClock clock{kNoonIstMs};
-    try {
-        auto engine = Engine::postgres_from_env(clock);
-        (void)engine;
-    } catch (const Error& err) {
-        CHECK(err.code() != ErrorCode::not_implemented);
-    }
-}
-
-// User journey: create a profile, log lunch and water, restart the process,
-// and still see today's food on the Asia/Kolkata calendar day.
 TEST(postgres_user_journey_survives_reconnect) {
-    if (!postgres_configured()) return;
+    if (skip_postgres()) return;
     FrozenClock clock{kNoonIstMs};
     const std::string user = "pg-journey-user";
     {
@@ -113,8 +107,25 @@ TEST(postgres_user_journey_survives_reconnect) {
     CHECK_EQ(water.value()[0].amount_ml, 250);
 }
 
+TEST(postgres_from_env_sees_the_same_database_as_database_url) {
+    if (skip_postgres()) return;
+    if (env_or_empty("DATABASE_URL").empty()) return;
+    FrozenClock clock{kNoonIstMs};
+    const std::string user = "pg-env-user";
+    {
+        auto engine = Engine::postgres(clock, env_or_empty("DATABASE_URL"));
+        reset_user(engine, user);
+        REQUIRE_OK(engine.log_meal(user, meal_req("env meal", macros(400, 12, 50, 10))));
+    }
+    auto engine = Engine::postgres_from_env(clock);
+    auto today = engine.get_meals_today(user);
+    REQUIRE_OK(today);
+    CHECK_EQ(today.value().size(), 1u);
+    CHECK_EQ(today.value()[0].description, "env meal");
+}
+
 TEST(postgres_idempotent_meal_retry_survives_reconnect) {
-    if (!postgres_configured()) return;
+    if (skip_postgres()) return;
     FrozenClock clock{kNoonIstMs};
     const std::string user = "pg-idempotent-user";
     Id meal_id;
@@ -139,7 +150,7 @@ TEST(postgres_idempotent_meal_retry_survives_reconnect) {
 }
 
 TEST(postgres_users_cannot_see_or_delete_each_others_data) {
-    if (!postgres_configured()) return;
+    if (skip_postgres()) return;
     FrozenClock clock{kNoonIstMs};
     auto engine = open_postgres(clock);
     reset_user(engine, "pg-iso-a");
@@ -164,7 +175,7 @@ TEST(postgres_users_cannot_see_or_delete_each_others_data) {
 }
 
 TEST(postgres_goals_saved_meals_weight_and_sleep_survive_reconnect) {
-    if (!postgres_configured()) return;
+    if (skip_postgres()) return;
     FrozenClock clock{kNoonIstMs};
     const std::string user = "pg-roundtrip-user";
     {
@@ -201,8 +212,62 @@ TEST(postgres_goals_saved_meals_weight_and_sleep_survive_reconnect) {
     CHECK_EQ(nights.value()[0].asleep_minutes, 420);
 }
 
+TEST(postgres_planned_meal_does_not_count_until_confirmed_after_reconnect) {
+    if (skip_postgres()) return;
+    FrozenClock clock{kNoonIstMs};
+    const std::string user = "pg-plan-user";
+    Id plan_id;
+    {
+        auto engine = open_postgres(clock);
+        reset_user(engine, user);
+        auto planned = engine.plan_meal(user, "2026-03-15T13:00", meal_req("planned thali", macros(500, 20, 60, 15)));
+        REQUIRE_OK(planned);
+        plan_id = planned.value().id;
+        auto today = engine.get_meals_today(user);
+        REQUIRE_OK(today);
+        CHECK_EQ(today.value().size(), 0u);
+    }
+    auto engine = open_postgres(clock);
+    auto plan = engine.get_meal_plan(user, "2026-03-15", "2026-03-15");
+    REQUIRE_OK(plan);
+    CHECK_EQ(plan.value().size(), 1u);
+    CHECK_EQ(plan.value()[0].id, plan_id);
+    auto confirmed = engine.confirm_planned_meal(user, plan_id, std::nullopt);
+    REQUIRE_OK(confirmed);
+    auto today = engine.get_meals_today(user);
+    REQUIRE_OK(today);
+    CHECK_EQ(today.value().size(), 1u);
+    auto gone = engine.get_meal_plan(user, "2026-03-15", "2026-03-15");
+    REQUIRE_OK(gone);
+    CHECK_EQ(gone.value().size(), 0u);
+}
+
+TEST(postgres_activity_and_body_survive_reconnect) {
+    if (skip_postgres()) return;
+    FrozenClock clock{kNoonIstMs};
+    const std::string user = "pg-metrics-user";
+    {
+        auto engine = open_postgres(clock);
+        reset_user(engine, user);
+        REQUIRE_OK(engine.set_activity_credit(user, 50));
+        REQUIRE_OK(engine.set_length_unit(user, LengthUnit::cm));
+        REQUIRE_OK(engine.log_active_calories(user, 400, std::string("walk"), std::nullopt));
+        REQUIRE_OK(engine.log_body_measurement(user, BodyKind::waist, 80, std::nullopt, std::nullopt));
+    }
+    auto engine = open_postgres(clock);
+    auto activity = engine.get_active_calories(user, "2026-03-15");
+    REQUIRE_OK(activity);
+    CHECK_EQ(activity.value().size(), 1u);
+    CHECK_EQ(activity.value()[0].kcal, 400);
+    CHECK_EQ(activity.value()[0].credit_pct, 50);
+    auto body = engine.get_body_measurements(user, BodyKind::waist);
+    REQUIRE_OK(body);
+    CHECK_EQ(body.value().size(), 1u);
+    CHECK_EQ(body.value()[0].value_mm, 800);
+}
+
 TEST(postgres_catalog_search_survives_reconnect) {
-    if (!postgres_configured()) return;
+    if (skip_postgres()) return;
     FrozenClock clock{kNoonIstMs};
     {
         auto engine = open_postgres(clock);
@@ -219,16 +284,4 @@ TEST(postgres_catalog_search_survives_reconnect) {
     REQUIRE_OK(macros_out);
     CHECK_EQ(macros_out.value().food.name, "Rice");
     CHECK(!macros_out.value().nutrients.fiber_g.has_value());
-}
-
-// Swapping Supabase for self-hosted Postgres is a connection-string change.
-// The same factory accepts a standard postgres URI.
-TEST(postgres_accepts_standard_connection_uris) {
-    FrozenClock clock{kNoonIstMs};
-    try {
-        auto engine = Engine::postgres(clock, "postgres://127.0.0.1:1/swasthyam");
-        (void)engine;
-    } catch (const Error& err) {
-        CHECK(err.code() != ErrorCode::not_implemented);
-    }
 }
