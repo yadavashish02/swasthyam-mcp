@@ -271,9 +271,13 @@ describe("MCP gateway", () => {
       .result.tools;
     const logMeal = tools.find((tool) => tool.name === "log_meal");
     const updatePlan = tools.find((tool) => tool.name === "update_planned_meal");
+    const updateSaved = tools.find((tool) => tool.name === "update_saved_meal");
+    const deleteSaved = tools.find((tool) => tool.name === "delete_saved_meal");
     const deleteAccount = tools.find((tool) => tool.name === "delete_account");
     assert.ok(logMeal);
     assert.ok(updatePlan);
+    assert.ok(updateSaved);
+    assert.ok(deleteSaved);
     assert.ok(deleteAccount);
     assert.equal(logMeal!.inputSchema.type, "object");
     assert.ok(((logMeal!.inputSchema.required as string[]) ?? []).includes("description"));
@@ -283,6 +287,14 @@ describe("MCP gateway", () => {
       assert.ok(field in planProps, field);
     }
     assert.ok(((deleteAccount!.inputSchema.required as string[]) ?? []).includes("confirm"));
+    const savedUpdateProps = (updateSaved!.inputSchema.properties as Record<string, unknown>) ?? {};
+    for (const field of ["saved_meal_id", "id", "name", "description", "items", "calories", "protein_g"]) {
+      assert.ok(field in savedUpdateProps, field);
+    }
+    const savedDeleteProps = (deleteSaved!.inputSchema.properties as Record<string, unknown>) ?? {};
+    assert.ok("saved_meal_id" in savedDeleteProps);
+    assert.equal("calories" in savedDeleteProps, false);
+    assert.equal("items" in savedDeleteProps, false);
   });
 
   test("tools/call loads alcohol_tracking from the profile before formatting", async () => {

@@ -18,6 +18,7 @@ import {
   setTimezoneInput,
   updateMealInput,
   updatePlannedMealInput,
+  updateSavedMealInput,
 } from "../src/schemas.js";
 import { assertRefused } from "./helpers.js";
 
@@ -194,6 +195,22 @@ describe("tool input schemas", () => {
     });
     assert.equal(deleted.planned_meal_id, "plan-1");
     assert.equal((deleted as { description?: string }).description, undefined);
+  });
+
+  test("update_saved_meal accepts a rename or replacement meal fields", () => {
+    const renamed = updateSavedMealInput.parse({ saved_meal_id: "saved-1", name: "Poha bowl" });
+    assert.equal(renamed.name, "Poha bowl");
+    const replaced = updateSavedMealInput.parse({
+      id: "saved-1",
+      description: "upma",
+      calories: 220,
+      protein_g: 6,
+      carbs_g: 40,
+      fat_g: 4,
+    });
+    assert.equal(replaced.calories, 220);
+    assertRefused(() => updateSavedMealInput.parse({ saved_meal_id: "saved-1", name: "" }));
+    assertRefused(() => updateSavedMealInput.parse({ name: "Poha bowl" }));
   });
 
   test("delete_account requires confirm true", () => {

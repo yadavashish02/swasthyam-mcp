@@ -263,7 +263,185 @@ describe("tool handlers", () => {
     assert.equal(shown.text.includes("14"), true);
     assert.equal((shown.structuredContent as { alcohol_g?: unknown }).alcohol_g, 14);
   });
+
+  test("tracking-off summary hides alcohol_g in text and structuredContent", async () => {
+    const summary = {
+      meal_count: 1,
+      totals: { calories: 800, alcohol_g: 14 },
+      alcohol_g: 14,
+    };
+    const backend = payloadBackend(summary);
+    const hidden = await callTool("get_nutrition_summary", {}, ctx(backend.client, false));
+    const shown = await callTool("get_nutrition_summary", {}, ctx(backend.client, true));
+    assert.equal(hidden.text.includes("alcohol_g"), false);
+    assert.equal(hidden.text.includes("14"), false);
+    assert.equal(JSON.stringify(hidden.structuredContent).includes("alcohol_g"), false);
+    assert.equal(shown.text.includes("alcohol_g"), true);
+    assert.equal(shown.text.includes("14"), true);
+    assert.equal(
+      ((shown.structuredContent as { totals?: { alcohol_g?: unknown } }).totals ?? {}).alcohol_g,
+      14,
+    );
+  });
+
+  test("export_all_data keeps alcohol_g in text and structuredContent when tracking is off", async () => {
+    const exported = {
+      meals: [{ id: "meal-1", description: "beer", calories: 150, alcohol_g: 14 }],
+      saved_meals: [],
+    };
+    const backend = payloadBackend(exported);
+    const result = await callTool("export_all_data", {}, ctx(backend.client, false));
+    assert.equal(result.text.includes("alcohol_g"), true);
+    assert.equal(result.text.includes("14"), true);
+    assert.equal(
+      ((result.structuredContent as { meals: Array<{ alcohol_g?: unknown }> }).meals[0] ?? {})
+        .alcohol_g,
+      14,
+    );
+  });
+
+  test("update_saved_meal rejects invalid input without a write", async () => {
+    const backend = savedMealBackend();
+    for (const args of [
+      { saved_meal_id: "saved-1", name: "" },
+      { saved_meal_id: "saved-1", name: 12 },
+      { name: "Poha bowl" },
+      { saved_meal_id: "saved-1", calories: -1 },
+    ]) {
+      let result;
+      try {
+        result = await callTool("update_saved_meal", args, ctx(backend.client));
+      } catch (err) {
+        if (err instanceof NotImplementedError) throw err;
+        result = { isError: true, text: String(err) };
+      }
+      assert.equal(result.isError, true, JSON.stringify(args));
+    }
+    assert.equal(
+      backend.calls.filter((call) => call.method === "PATCH").length,
+      0,
+    );
+  });
+
+  test("update_saved_meal rename-only keeps stored meal contents", async () => {
+    const backend = savedMealBackend();
+    const result = await callTool(
+      "update_saved_meal",
+      { saved_meal_id: "saved-1", name: "Poha bowl" },
+      ctx(backend.client),
+    );
+    assert.equal(result.isError ?? false, false);
+    const patch = backend.calls.find((call) => call.method === "PATCH");
+    assert.ok(patch);
+    assert.equal(patch!.path, "/v1/saved-meals/saved-1");
+    const body = patch!.body as Record<string, unknown>;
+    assert.equal(body.name, "Poha bowl");
+    assert.equal(body.calories, 300);
+    assert.equal(body.protein_g, 8);
+    assert.equal(body.carbs_g, 50);
+    assert.equal(body.fat_g, 6);
+    assert.equal(body.user_id, undefined);
+    assert.equal(body.saved_meal_id, undefined);
+  });
+
+  test("update_saved_meal can change contents", async () => {
+    const backend = savedMealBackend();
+    const result = await callTool(
+      "update_saved_meal",
+      {
+        id: "saved-1",
+        description: "upma",
+        calories: 220,
+        protein_g: 6,
+        carbs_g: 40,
+        fat_g: 4,
+      },
+      ctx(backend.client),
+    );
+    assert.equal(result.isError ?? false, false);
+    const patch = backend.calls.find((call) => call.method === "PATCH");
+    assert.ok(patch);
+    const body = patch!.body as Record<string, unknown>;
+    assert.equal(body.name, "Poha");
+    assert.equal(body.description, "upma");
+    assert.equal(body.calories, 220);
+    assert.equal(body.protein_g, 6);
+    assert.equal(body.carbs_g, 40);
+    assert.equal(body.fat_g, 4);
+  });
+
+  test("update_saved_meal refuses a missing saved meal without a write", async () => {
+    const backend = savedMealBackend();
+    let result;
+    try {
+      result = await callTool(
+        "update_saved_meal",
+        { saved_meal_id: "missing", name: "Poha bowl" },
+        ctx(backend.client),
+      );
+    } catch (err) {
+      if (err instanceof NotImplementedError) throw err;
+      result = { isError: true, text: String(err) };
+    }
+    assert.equal(result.isError, true);
+    assert.equal(
+      backend.calls.filter((call) => call.method === "PATCH").length,
+      0,
+    );
+  });
 });
+
+function payloadBackend(payload: unknown) {
+  const calls: Array<{ userId: string; method: string; path: string; body?: unknown }> = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    calls.push({
+      userId: new Headers(init?.headers).get("X-User-Id") ?? "",
+      method: init?.method ?? "GET",
+      path: url.pathname + url.search,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return {
+    calls,
+    client: new NutritiondClient("http://127.0.0.1:8081", "s3cret", fetchImpl),
+  };
+}
+
+function savedMealBackend() {
+  const stored = {
+    id: "saved-1",
+    user_id: "user-a",
+    name: "Poha",
+    meal_type: "breakfast",
+    nutrients: { calories: 300, protein_g: 8, carbs_g: 50, fat_g: 6 },
+    items: [],
+  };
+  const calls: Array<{ userId: string; method: string; path: string; body?: unknown }> = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+    calls.push({
+      userId: new Headers(init?.headers).get("X-User-Id") ?? "",
+      method,
+      path: url.pathname + url.search,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    const payload = method === "GET" ? [stored] : { ...stored, ...(init?.body ? JSON.parse(String(init.body)) : {}) };
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return {
+    calls,
+    client: new NutritiondClient("http://127.0.0.1:8081", "s3cret", fetchImpl),
+  };
+}
 
 describe("formatters", () => {
   test("alcohol is hidden when tracking is off", () => {

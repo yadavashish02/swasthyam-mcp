@@ -212,6 +212,38 @@ export const savedMealIdInput = z.object({
   id: z.string().min(1).optional(),
   name: z.string().min(1).optional(),
 });
+export const updateSavedMealInput = z
+  .object({
+    saved_meal_id: z.string().min(1).optional(),
+    id: z.string().min(1).optional(),
+    name: z.string().min(1).optional(),
+    description: z.string().min(1).optional(),
+    logged_at: z.string().optional(),
+    meal_type: z.string().optional(),
+    notes: z.string().optional(),
+    items: z.array(mealItemInput).min(1).optional(),
+    food_ref: foodRefInput.optional(),
+    calories: blankAsAbsent(requiredMacro.optional()),
+    protein_g: blankAsAbsent(requiredMacro.optional()),
+    carbs_g: blankAsAbsent(requiredMacro.optional()),
+    fat_g: blankAsAbsent(requiredMacro.optional()),
+    fiber_g: optionalNutrient,
+    sugar_g: optionalNutrient,
+    added_sugar_g: optionalNutrient,
+    saturated_fat_g: optionalNutrient,
+    trans_fat_g: optionalNutrient,
+    sodium_mg: optionalNutrient,
+    caffeine_mg: optionalNutrient,
+    alcohol_g: optionalNutrient,
+  })
+  .superRefine((value, ctx) => {
+    if (value.saved_meal_id === undefined && value.id === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "saved_meal_id or id is required",
+      });
+    }
+  });
 export const planMealInput = logMealInput.and(z.object({ planned_for: z.string().min(1) }));
 export const mealPlanRangeInput = z.object({
   start_date: z.string().min(1).optional(),

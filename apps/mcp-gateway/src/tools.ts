@@ -42,6 +42,7 @@ import {
   trendsInput,
   updateMealInput,
   updatePlannedMealInput,
+  updateSavedMealInput,
   waterDateInput,
   waterIdInput,
   weightDateInput,
@@ -142,29 +143,139 @@ function stripAlcohol(value: unknown): unknown {
   return value;
 }
 
-function structuredFor(data: unknown, ctx: ToolContext): unknown {
-  return ctx.alcoholTracking ? data : stripAlcohol(data);
+function structuredFor(data: unknown, ctx: ToolContext, keepAlcohol = false): unknown {
+  return keepAlcohol || ctx.alcoholTracking ? data : stripAlcohol(data);
 }
 
-function resultFrom(data: unknown, ctx: ToolContext): ToolResult {
+function resultFrom(data: unknown, ctx: ToolContext, keepAlcohol = false): ToolResult {
+  const visible = structuredFor(data, ctx, keepAlcohol);
   const meal = mealView(data);
   if (meal) {
     return {
-      text: formatMeal(meal, { alcoholTracking: ctx.alcoholTracking }),
-      structuredContent: structuredFor(data, ctx),
+      text: formatMeal(meal, { alcoholTracking: keepAlcohol || ctx.alcoholTracking }),
+      structuredContent: visible,
     };
   }
   if (Array.isArray(data)) {
-    const lines = data.map((entry) => {
+    const visibleEntries = Array.isArray(visible) ? visible : data;
+    const lines = data.map((entry, index) => {
       const view = mealView(entry);
-      return view ? formatMeal(view, { alcoholTracking: ctx.alcoholTracking }) : JSON.stringify(entry);
+      return view
+        ? formatMeal(view, { alcoholTracking: keepAlcohol || ctx.alcoholTracking })
+        : JSON.stringify(visibleEntries[index]);
     });
-    return { text: lines.join("\n") || "[]", structuredContent: structuredFor(data, ctx) };
+    return { text: lines.join("\n") || "[]", structuredContent: visible };
   }
   return {
-    text: typeof data === "string" ? data : JSON.stringify(data ?? {}),
-    structuredContent: structuredFor(data, ctx),
+    text: typeof data === "string" ? data : JSON.stringify(visible ?? {}),
+    structuredContent: visible,
   };
+}
+
+const NUTRIENT_KEYS = [
+  "calories",
+  "protein_g",
+  "carbs_g",
+  "fat_g",
+  "fiber_g",
+  "sugar_g",
+  "added_sugar_g",
+  "saturated_fat_g",
+  "trans_fat_g",
+  "sodium_mg",
+  "caffeine_mg",
+  "alcohol_g",
+] as const;
+
+function savedMealRows(data: unknown): Record<string, unknown>[] {
+  if (Array.isArray(data)) return data.map(asRecord);
+  const row = asRecord(data);
+  if (Array.isArray(row.saved_meals)) return row.saved_meals.map(asRecord);
+  if (typeof row.id === "string" || typeof row.saved_meal_id === "string") return [row];
+  return [];
+}
+
+function findSavedMeal(data: unknown, id: string): Record<string, unknown> | null {
+  for (const row of savedMealRows(data)) {
+    if (row.id === id || row.saved_meal_id === id) return row;
+  }
+  return null;
+}
+
+function flattenSavedItem(item: unknown): Record<string, unknown> {
+  const row = asRecord(item);
+  const nutrients = asRecord(row.nutrients);
+  const out: Record<string, unknown> = { ...row };
+  for (const [key, value] of Object.entries(nutrients)) {
+    if (out[key] === undefined) out[key] = value;
+  }
+  delete out.nutrients;
+  delete out.sources;
+  delete out.position;
+  return out;
+}
+
+function nutrientSource(row: Record<string, unknown>): Record<string, unknown> {
+  const nested = asRecord(row.nutrients);
+  return Object.keys(nested).length > 0 ? nested : row;
+}
+
+function storedMealBody(existing: Record<string, unknown>): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (typeof existing.description === "string" && existing.description.length > 0) {
+    body.description = existing.description;
+  } else if (typeof existing.name === "string" && existing.name.length > 0) {
+    body.description = existing.name;
+  }
+  if (existing.meal_type !== undefined) body.meal_type = existing.meal_type;
+  if (existing.notes !== undefined) body.notes = existing.notes;
+  if (existing.logged_at !== undefined) body.logged_at = existing.logged_at;
+  if (existing.food_ref !== undefined) body.food_ref = existing.food_ref;
+  const items = Array.isArray(existing.items) ? existing.items : [];
+  if (items.length > 0) {
+    body.items = items.map(flattenSavedItem);
+    return body;
+  }
+  const nutrients = nutrientSource(existing);
+  for (const key of NUTRIENT_KEYS) {
+    if (nutrients[key] !== undefined && nutrients[key] !== null) body[key] = nutrients[key];
+  }
+  return body;
+}
+
+function callerSentNutrients(parsed: Record<string, unknown>): boolean {
+  return NUTRIENT_KEYS.some((key) => parsed[key] !== undefined);
+}
+
+function mergeSavedMealUpdate(
+  existing: Record<string, unknown>,
+  parsed: Record<string, unknown>,
+): Record<string, unknown> {
+  const body = storedMealBody(existing);
+  const name = parsed.name ?? existing.name;
+  if (typeof name !== "string" || name.length === 0) {
+    throw new ToolError("saved meal name is invalid");
+  }
+  body.name = name;
+  for (const key of ["description", "logged_at", "meal_type", "notes"] as const) {
+    if (parsed[key] !== undefined) body[key] = parsed[key];
+  }
+  if (parsed.items !== undefined) {
+    body.items = parsed.items;
+    for (const key of NUTRIENT_KEYS) delete body[key];
+    if (parsed.food_ref !== undefined) body.food_ref = parsed.food_ref;
+  } else if (callerSentNutrients(parsed) || parsed.food_ref !== undefined) {
+    delete body.items;
+    for (const key of NUTRIENT_KEYS) {
+      if (parsed[key] !== undefined) body[key] = parsed[key];
+    }
+    if (parsed.food_ref !== undefined) body.food_ref = parsed.food_ref;
+  }
+  delete body.user_id;
+  delete body.userId;
+  delete body.id;
+  delete body.saved_meal_id;
+  return body;
 }
 
 function rejectIgnoredOnly(
@@ -184,9 +295,10 @@ async function backendCall(
   method: string,
   path: string,
   body?: unknown,
+  keepAlcohol = false,
 ): Promise<ToolResult> {
   const data = await ctx.backend.call(ctx.userId, method, path, body);
-  return resultFrom(data, ctx);
+  return resultFrom(data, ctx, keepAlcohol);
 }
 
 export async function callTool(
@@ -255,9 +367,18 @@ export async function callTool(
         return await backendCall(ctx, "POST", "/v1/saved-meals/log", omitUndefined(parsed));
       }
       case "update_saved_meal": {
-        const parsed = asRecord(input);
+        const parsed = asRecord(parseOrThrow(updateSavedMealInput, input));
         const id = firstId(parsed, ["saved_meal_id", "id"]);
-        return await backendCall(ctx, "PATCH", `/v1/saved-meals/${encode(id)}`, omitUndefined(parsed));
+        const listed = await ctx.backend.call(ctx.userId, "GET", "/v1/saved-meals");
+        const existing = findSavedMeal(listed, id);
+        if (!existing) throw new ToolError("saved meal not found");
+        const body = mergeSavedMealUpdate(existing, parsed);
+        return await backendCall(
+          ctx,
+          "PATCH",
+          `/v1/saved-meals/${encode(id)}`,
+          omitUndefined(body),
+        );
       }
       case "delete_saved_meal": {
         const parsed = asRecord(parseOrThrow(savedMealIdInput, input));
@@ -493,7 +614,7 @@ export async function callTool(
         return await backendCall(ctx, "POST", "/v1/profile/alcohol-tracking", omitUndefined(parsed));
       }
       case "export_all_data":
-        return await backendCall(ctx, "GET", "/v1/export");
+        return await backendCall(ctx, "GET", "/v1/export", undefined, true);
       case "delete_account": {
         const parsed = asRecord(parseOrThrow(deleteAccountInput, input));
         if (parsed.confirm !== true) {
