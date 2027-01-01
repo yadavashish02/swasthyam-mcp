@@ -106,6 +106,9 @@ function firstId(args: Record<string, unknown>, keys: string[]): string {
 }
 
 function encode(value: string): string {
+  if (value === "." || value === "..") {
+    throw new ToolError("id is invalid");
+  }
   return encodeURIComponent(value);
 }
 
@@ -234,7 +237,6 @@ function storedMealBody(existing: Record<string, unknown>): Record<string, unkno
   const items = Array.isArray(existing.items) ? existing.items : [];
   if (items.length > 0) {
     body.items = items.map(flattenSavedItem);
-    return body;
   }
   const nutrients = nutrientSource(existing);
   for (const key of NUTRIENT_KEYS) {
@@ -265,7 +267,10 @@ function mergeSavedMealUpdate(
     for (const key of NUTRIENT_KEYS) delete body[key];
     if (parsed.food_ref !== undefined) body.food_ref = parsed.food_ref;
   } else if (callerSentNutrients(parsed) || parsed.food_ref !== undefined) {
-    delete body.items;
+    const storedItems = Array.isArray(existing.items) ? existing.items : [];
+    if (storedItems.length === 0) {
+      delete body.items;
+    }
     for (const key of NUTRIENT_KEYS) {
       if (parsed[key] !== undefined) body[key] = parsed[key];
     }
@@ -369,6 +374,7 @@ export async function callTool(
       case "update_saved_meal": {
         const parsed = asRecord(parseOrThrow(updateSavedMealInput, input));
         const id = firstId(parsed, ["saved_meal_id", "id"]);
+        encode(id);
         const listed = await ctx.backend.call(ctx.userId, "GET", "/v1/saved-meals");
         const existing = findSavedMeal(listed, id);
         if (!existing) throw new ToolError("saved meal not found");

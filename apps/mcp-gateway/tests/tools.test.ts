@@ -370,6 +370,44 @@ describe("tool handlers", () => {
     assert.equal(body.fat_g, 4);
   });
 
+  test("update_saved_meal calories-only keeps itemized meal items and unspecified macros", async () => {
+    const backend = savedMealBackend({
+      id: "saved-1",
+      user_id: "user-a",
+      name: "Poha",
+      description: "poha",
+      meal_type: "breakfast",
+      nutrients: { calories: 300, protein_g: 8, carbs_g: 50, fat_g: 6 },
+      items: [
+        {
+          name: "poha",
+          amount: 150,
+          unit: "g",
+          calories: 300,
+          protein_g: 8,
+          carbs_g: 50,
+          fat_g: 6,
+        },
+      ],
+    });
+    const result = await callTool(
+      "update_saved_meal",
+      { saved_meal_id: "saved-1", calories: 220 },
+      ctx(backend.client),
+    );
+    assert.equal(result.isError ?? false, false);
+    const patch = backend.calls.find((call) => call.method === "PATCH");
+    assert.ok(patch);
+    const body = patch!.body as Record<string, unknown>;
+    assert.equal(body.calories, 220);
+    assert.equal(body.protein_g, 8);
+    assert.equal(body.carbs_g, 50);
+    assert.equal(body.fat_g, 6);
+    assert.ok(Array.isArray(body.items));
+    assert.equal((body.items as unknown[]).length, 1);
+    assert.equal((body.items as Array<{ name: string }>)[0]?.name, "poha");
+  });
+
   test("update_saved_meal refuses a missing saved meal without a write", async () => {
     const backend = savedMealBackend();
     let result;
@@ -388,6 +426,53 @@ describe("tool handlers", () => {
       backend.calls.filter((call) => call.method === "PATCH").length,
       0,
     );
+  });
+
+  test("dot-segment path ids are refused before any backend call", async () => {
+    const backend = recordingBackend();
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["delete_meal", { meal_id: "." }],
+      ["delete_meal", { meal_id: ".." }],
+      ["confirm_planned_meal", { planned_meal_id: ".." }],
+      ["confirm_planned_meal", { planned_meal_id: "." }],
+      ["update_meal", { meal_id: "..", description: "rice" }],
+      ["delete_saved_meal", { saved_meal_id: ".." }],
+      ["update_saved_meal", { saved_meal_id: "..", name: "Poha" }],
+      ["update_planned_meal", { planned_meal_id: ".", description: "dal" }],
+      ["delete_planned_meal", { planned_meal_id: ".." }],
+      ["lookup_barcode", { barcode: ".." }],
+      ["get_food_macros", { food_id: ".." }],
+      ["delete_water", { water_id: ".." }],
+      ["update_weight", { weight_id: "..", value: 70 }],
+      ["delete_weight", { weight_id: ".." }],
+      ["update_body_measurement", { measurement_id: "..", value: 80 }],
+      ["delete_body_measurement", { measurement_id: ".." }],
+      ["delete_active_calories", { activity_id: ".." }],
+      ["delete_sleep", { sleep_id: ".." }],
+    ];
+    for (const [name, args] of cases) {
+      let result;
+      try {
+        result = await callTool(name, args, ctx(backend.client));
+      } catch (err) {
+        if (err instanceof NotImplementedError) throw err;
+        result = { isError: true, text: String(err) };
+      }
+      assert.equal(result.isError, true, `${name} ${JSON.stringify(args)}`);
+    }
+    assert.equal(backend.calls.length, 0);
+
+    await callTool("delete_meal", { meal_id: "meal-1" }, ctx(backend.client));
+    await callTool(
+      "confirm_planned_meal",
+      { planned_meal_id: "plan-1", logged_at: "2026-03-16T12:00:00Z" },
+      ctx(backend.client),
+    );
+    assert.equal(backend.calls.length, 2);
+    assert.equal(backend.calls[0].method, "DELETE");
+    assert.equal(backend.calls[0].path, "/v1/meals/meal-1");
+    assert.equal(backend.calls[1].method, "POST");
+    assert.equal(backend.calls[1].path, "/v1/plans/plan-1/confirm");
   });
 });
 
@@ -412,15 +497,14 @@ function payloadBackend(payload: unknown) {
   };
 }
 
-function savedMealBackend() {
-  const stored = {
-    id: "saved-1",
-    user_id: "user-a",
-    name: "Poha",
-    meal_type: "breakfast",
-    nutrients: { calories: 300, protein_g: 8, carbs_g: 50, fat_g: 6 },
-    items: [],
-  };
+function savedMealBackend(stored: Record<string, unknown> = {
+  id: "saved-1",
+  user_id: "user-a",
+  name: "Poha",
+  meal_type: "breakfast",
+  nutrients: { calories: 300, protein_g: 8, carbs_g: 50, fat_g: 6 },
+  items: [],
+}) {
   const calls: Array<{ userId: string; method: string; path: string; body?: unknown }> = [];
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
