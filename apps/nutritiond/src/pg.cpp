@@ -3,13 +3,17 @@
 #include "internal.hpp"
 #include "swasthyam/units.hpp"
 
+#include <pqxx/version>
 // Ubuntu's libpqxx 7.8 package is built without std::source_location, while
-// C++20 headers enable it. Match the installed ABI.
+// C++20 headers enable it. Match the installed ABI. 7.10 decides this at
+// library build time with PQXX_HAVE_SOURCE_LOCATION instead.
+#if PQXX_VERSION_MAJOR < 7 || (PQXX_VERSION_MAJOR == 7 && PQXX_VERSION_MINOR < 10)
 #include <version>
 #ifdef __cpp_lib_source_location
 #undef __cpp_lib_source_location
 #endif
 #define __cpp_lib_source_location 0
+#endif
 #include <pqxx/pqxx>
 
 #include <algorithm>
@@ -341,16 +345,23 @@ std::vector<FoodPortion> decode_portions(std::string_view json) {
 
 std::string iso_from_pg(std::string raw) {
     if (raw.size() >= 19 && raw[10] == ' ') raw[10] = 'T';
-    auto plus = raw.find('+');
-    auto minus = raw.find('-', 11);
-    std::size_t cut = std::string::npos;
-    if (plus != std::string::npos) cut = plus;
-    else if (minus != std::string::npos) cut = minus;
-    if (cut != std::string::npos) raw.resize(cut);
-    if (!raw.empty() && raw.back() == 'Z') raw.pop_back();
-    auto dot = raw.find('.');
-    if (dot != std::string::npos) raw.resize(dot);
-    if (raw.size() == 19) raw.push_back('Z');
+    // timestamptz::text is session-local: 2026-01-02 17:30:00+05:30 or +00 or -05.
+    std::size_t tz = std::string::npos;
+    for (std::size_t i = 19; i < raw.size(); ++i) {
+        if (raw[i] == '+' || raw[i] == '-') {
+            tz = i;
+            break;
+        }
+        if (raw[i] == 'Z') break;
+    }
+    if (tz != std::string::npos) {
+        std::string off = raw.substr(tz);
+        if (off.size() == 3) off += ":00";
+        else if (off.size() == 5 && off[3] != ':') off.insert(3, ":");
+        raw = raw.substr(0, tz) + off;
+    } else if (raw.find('Z') == std::string::npos && raw.size() >= 19) {
+        raw.push_back('Z');
+    }
     InstantMs ms = 0;
     if (try_parse_utc_iso(raw, ms)) return format_utc_iso(ms);
     return raw;
@@ -541,11 +552,16 @@ struct PgStore::Conn {
     void connect() {
         db = std::make_unique<pqxx::connection>(conninfo);
         if (!db->is_open()) fail(ErrorCode::invalid_argument, "postgres connection failed");
+        pqxx::work tz(*db);
+        tz.exec("SET TIME ZONE 'UTC'");
+        tz.commit();
         apply_migrations(*db);
     }
 
+    bool is_open() const { return db && db->is_open(); }
+
     pqxx::connection& get() {
-        if (!db || !db->is_open()) connect();
+        if (!is_open()) connect();
         return *db;
     }
 
@@ -586,9 +602,20 @@ PgStore::~PgStore() = default;
 template <typename Fn>
 auto PgStore::with_reconnect(Fn fn) -> decltype(fn()) {
     try {
+        if (session_lock_held_ && !conn_->is_open()) {
+            session_lock_held_ = false;
+            fail(ErrorCode::invalid_argument, "postgres connection lost while holding a lock");
+        }
         conn_->get();
         return fn();
     } catch (const pqxx::broken_connection&) {
+        if (session_lock_held_) {
+            // Session locks die with the old connection. Do not retry unlocked,
+            // and do not repeat a statement whose commit may already have landed.
+            session_lock_held_ = false;
+            conn_->reconnect();
+            fail(ErrorCode::invalid_argument, "postgres connection lost while holding a lock");
+        }
         conn_->reconnect();
         return fn();
     }
@@ -611,9 +638,11 @@ void PgStore::lock_user(const UserId& user_id) {
         sql_exec(tx, "SELECT pg_advisory_lock(hashtextextended($1, 8723))", key);
         tx.commit();
     });
+    session_lock_held_ = true;
 }
 
 void PgStore::unlock_user(const UserId& user_id) {
+    session_lock_held_ = false;
     try {
         with_reconnect([&] {
             std::string key = user_id.empty() ? std::string("swasthyam-catalog") : user_id;

@@ -51,6 +51,7 @@ public:
 private:
     struct Conn;
     std::unique_ptr<Conn> conn_;
+    bool session_lock_held_ = false;
     template <typename Fn>
     auto with_reconnect(Fn fn) -> decltype(fn());
 };

@@ -2,9 +2,12 @@
 #include "support.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <string>
+#include <thread>
 
 using namespace swasthyam;
 
@@ -58,6 +61,11 @@ Engine open_postgres(FrozenClock& clock) {
     std::string url = env_or_empty("DATABASE_URL");
     if (!url.empty()) return Engine::postgres(clock, url);
     return Engine::postgres_from_env(clock);
+}
+
+void reset_user(Engine& engine, const UserId& user_id) {
+    engine.delete_account(user_id);
+    REQUIRE_OK(engine.ensure_profile(user_id));
 }
 
 }  // namespace
@@ -184,4 +192,133 @@ TEST(postgres_failed_write_does_not_leave_a_partial_meal) {
     auto persisted = engine2.get_meals_today(user);
     REQUIRE_OK(persisted);
     CHECK_EQ(persisted.value().size(), 0u);
+}
+
+TEST(postgres_delete_account_does_not_rewrite_a_stale_catalog) {
+    if (!postgres_configured()) return;
+    FrozenClock clock{kNoonIstMs};
+    auto keeper = open_postgres(clock);
+    reset_user(keeper, "pg-del-a");
+    reset_user(keeper, "pg-del-b");
+
+    CatalogFood shared = food("ifct-rice-del", FoodSource::ifct, "Rice", {"chawal"}, macros(130, 2.7, 28, 0.3));
+    CatalogFood food_a = food("user-a-dal", FoodSource::user, "A dal", {"dal-a"}, macros(110, 7, 16, 1));
+    food_a.owner_id = "pg-del-a";
+    CatalogFood food_b = food("user-b-dal", FoodSource::user, "B dal", {"dal-b"}, macros(112, 7, 16, 1));
+    food_b.owner_id = "pg-del-b";
+    REQUIRE_OK(keeper.seed_catalog({shared, food_a, food_b}));
+
+    auto stale = open_postgres(clock);
+    auto loaded = stale.search_foods("pg-del-a", "dal-a", std::nullopt);
+    REQUIRE_OK(loaded);
+    CHECK(!loaded.value().empty());
+
+    REQUIRE_OK(keeper.delete_account("pg-del-b"));
+    REQUIRE_OK(stale.delete_account("pg-del-a"));
+
+    CHECK_EQ(psql_query("SELECT COUNT(*) FROM food.catalog WHERE id = 'user-b-dal'"), "0");
+    CHECK_EQ(psql_query("SELECT COUNT(*) FROM food.catalog WHERE id = 'user-a-dal'"), "0");
+    CHECK_EQ(psql_query("SELECT COUNT(*) FROM food.catalog WHERE id = 'ifct-rice-del'"), "1");
+    CHECK_EQ(psql_query("SELECT COUNT(*) FROM app.users WHERE id = 'pg-del-b'"), "0");
+    CHECK_EQ(psql_query("SELECT COUNT(*) FROM app.users WHERE id = 'pg-del-a'"), "0");
+}
+
+TEST(postgres_reconnect_during_locked_write_does_not_retry_unlocked) {
+    if (!postgres_configured()) return;
+    FrozenClock clock{kNoonIstMs};
+    const std::string user = "pg-lock-drop-user";
+    auto engine = open_postgres(clock);
+    engine.delete_account(user);
+    REQUIRE_OK(engine.ensure_profile(user));
+
+    psql_query(
+        "CREATE OR REPLACE FUNCTION app.pg_test_sleep_meal() RETURNS trigger AS $$ "
+        "BEGIN PERFORM pg_sleep(2); RETURN NEW; END; $$ LANGUAGE plpgsql");
+    psql_query("DROP TRIGGER IF EXISTS pg_test_sleep_meal ON app.meals");
+    psql_query(
+        "CREATE TRIGGER pg_test_sleep_meal BEFORE INSERT ON app.meals "
+        "FOR EACH ROW EXECUTE PROCEDURE app.pg_test_sleep_meal()");
+
+    std::string error;
+    std::thread worker([&] {
+        try {
+            auto logged = engine.log_meal(user, meal_req("during drop", macros(210, 8, 30, 4)));
+            if (!logged.ok()) error = logged.error().message();
+        } catch (const std::exception& ex) {
+            error = ex.what();
+        }
+    });
+
+    bool saw_sleep = false;
+    for (int i = 0; i < 40; ++i) {
+        std::string sleeping = psql_query(
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE query ILIKE '%pg_sleep%' "
+            "OR query ILIKE '%INSERT INTO app.meals%'");
+        if (sleeping != "0") {
+            saw_sleep = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    CHECK(saw_sleep);
+    psql_query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+        "AND usename = current_user");
+    worker.join();
+    CHECK(!error.empty());
+
+    psql_query("DROP TRIGGER IF EXISTS pg_test_sleep_meal ON app.meals");
+    psql_query("DROP FUNCTION IF EXISTS app.pg_test_sleep_meal()");
+
+    auto recovered = open_postgres(clock);
+    auto today = recovered.get_meals_today(user);
+    REQUIRE_OK(today);
+    CHECK(today.value().size() <= 1u);
+    REQUIRE_OK(recovered.log_meal(user, meal_req("after drop", macros(180, 6, 20, 5))));
+    auto again = recovered.get_meals_today(user);
+    REQUIRE_OK(again);
+    CHECK(again.value().size() >= 1u);
+    CHECK(again.value().size() <= 2u);
+}
+
+TEST(postgres_kolkata_session_keeps_utc_meal_instant_on_read) {
+    if (!postgres_configured()) return;
+    FrozenClock clock{kNoonIstMs};
+    const std::string user = "pg-tz-user";
+    psql_query("ALTER ROLE CURRENT_USER SET timezone TO 'Asia/Kolkata'");
+    try {
+        auto engine = open_postgres(clock);
+        engine.delete_account(user);
+        REQUIRE_OK(engine.ensure_profile(user));
+        REQUIRE_OK(engine.set_timezone(user, "Asia/Kolkata"));
+        LogMealRequest req = meal_req("late snack", macros(400, 12, 50, 10));
+        req.logged_at = "2026-03-15T01:30:00+05:30";  // 2026-03-14T20:00:00Z
+        auto logged = engine.log_meal(user, req);
+        REQUIRE_OK(logged);
+        CHECK_EQ(logged.value().logged_at, "2026-03-14T20:00:00Z");
+
+        std::string stored_before =
+            psql_query("SELECT to_char(logged_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
+                       "FROM app.meals WHERE user_id = 'pg-tz-user'");
+        CHECK_EQ(stored_before, "2026-03-14T20:00:00Z");
+
+        auto today = engine.get_meals_today(user);
+        REQUIRE_OK(today);
+        CHECK_EQ(today.value().size(), 1u);
+        CHECK_EQ(today.value()[0].logged_at, "2026-03-14T20:00:00Z");
+
+        std::string stored_after =
+            psql_query("SELECT to_char(logged_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
+                       "FROM app.meals WHERE user_id = 'pg-tz-user'");
+        CHECK_EQ(stored_after, stored_before);
+
+        auto previous_day = engine.get_meals_by_date(user, "2026-03-14");
+        REQUIRE_OK(previous_day);
+        CHECK_EQ(previous_day.value().size(), 0u);
+    } catch (...) {
+        psql_query("ALTER ROLE CURRENT_USER RESET timezone");
+        throw;
+    }
+    psql_query("ALTER ROLE CURRENT_USER RESET timezone");
 }
