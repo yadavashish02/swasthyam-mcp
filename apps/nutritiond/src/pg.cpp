@@ -486,48 +486,30 @@ std::string read_file(const std::filesystem::path& path) {
 }
 
 void apply_migrations(pqxx::connection& conn) {
-    {
-        pqxx::work lock(conn);
-        sql_exec(lock, "SELECT pg_advisory_lock(87231401)");
-        lock.commit();
-    }
-    try {
-        pqxx::work tx(conn);
-        tx.exec("CREATE SCHEMA IF NOT EXISTS app");
-        tx.exec(
-            "CREATE TABLE IF NOT EXISTS app.schema_migrations ("
-            "version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())");
-        tx.commit();
+    // One transaction so a transaction-mode pooler keeps the lock and the DDL
+    // on the same backend. The xact lock dies with COMMIT or ROLLBACK.
+    pqxx::work tx(conn);
+    tx.exec("SET TIME ZONE 'UTC'");
+    sql_exec(tx, "SELECT pg_advisory_xact_lock(87231401)");
+    tx.exec("CREATE SCHEMA IF NOT EXISTS app");
+    tx.exec(
+        "CREATE TABLE IF NOT EXISTS app.schema_migrations ("
+        "version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())");
 
-        std::string dir = find_migrations_dir();
-        std::vector<std::filesystem::path> files;
-        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-            if (entry.path().extension() == ".sql") files.push_back(entry.path());
-        }
-        std::sort(files.begin(), files.end());
-        for (const auto& path : files) {
-            std::string version = path.filename().string();
-            pqxx::work check(conn);
-            auto found = sql_exec(check, "SELECT 1 FROM app.schema_migrations WHERE version = $1", version);
-            check.commit();
-            if (!found.empty()) continue;
-            pqxx::work apply(conn);
-            apply.exec(read_file(path));
-            sql_exec(apply, "INSERT INTO app.schema_migrations(version) VALUES ($1)", version);
-            apply.commit();
-        }
-    } catch (...) {
-        try {
-            pqxx::work unlock(conn);
-            sql_exec(unlock, "SELECT pg_advisory_unlock(87231401)");
-            unlock.commit();
-        } catch (...) {
-        }
-        throw;
+    std::string dir = find_migrations_dir();
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() == ".sql") files.push_back(entry.path());
     }
-    pqxx::work unlock(conn);
-    sql_exec(unlock, "SELECT pg_advisory_unlock(87231401)");
-    unlock.commit();
+    std::sort(files.begin(), files.end());
+    for (const auto& path : files) {
+        std::string version = path.filename().string();
+        auto found = sql_exec(tx, "SELECT 1 FROM app.schema_migrations WHERE version = $1", version);
+        if (!found.empty()) continue;
+        tx.exec(read_file(path));
+        sql_exec(tx, "INSERT INTO app.schema_migrations(version) VALUES ($1)", version);
+    }
+    tx.commit();
 }
 
 MealItem read_item(const pqxx::row& row) {
@@ -546,6 +528,7 @@ MealItem read_item(const pqxx::row& row) {
 struct PgStore::Conn {
     std::string conninfo;
     std::unique_ptr<pqxx::connection> db;
+    std::unique_ptr<pqxx::work> request_tx_;
 
     explicit Conn(std::string info) : conninfo(std::move(info)) { connect(); }
 
@@ -565,7 +548,33 @@ struct PgStore::Conn {
         return *db;
     }
 
-    void reconnect() { connect(); }
+    void reconnect() {
+        request_tx_.reset();
+        connect();
+    }
+};
+
+// Uses the open request transaction when a user lock is held, otherwise a
+// short transaction that commits at the end of the call.
+struct PgStore::TxLease {
+    Conn& conn;
+    std::unique_ptr<pqxx::work> owned;
+
+    explicit TxLease(Conn& conn_) : conn(conn_) {
+        if (!conn.request_tx_) {
+            owned = std::make_unique<pqxx::work>(conn.get());
+            owned->exec("SET TIME ZONE 'UTC'");
+        }
+    }
+
+    pqxx::transaction_base& get() {
+        return conn.request_tx_ ? static_cast<pqxx::transaction_base&>(*conn.request_tx_)
+                                : static_cast<pqxx::transaction_base&>(*owned);
+    }
+
+    void commit() {
+        if (owned) owned->commit();
+    }
 };
 
 std::string postgres_conninfo_from_env() {
@@ -610,8 +619,9 @@ auto PgStore::with_reconnect(Fn fn) -> decltype(fn()) {
         return fn();
     } catch (const pqxx::broken_connection&) {
         if (session_lock_held_) {
-            // Session locks die with the old connection. Do not retry unlocked,
-            // and do not repeat a statement whose commit may already have landed.
+            // The request transaction and its xact lock die with the connection.
+            // Do not retry unlocked, and do not repeat a statement whose commit
+            // may already have landed.
             session_lock_held_ = false;
             conn_->reconnect();
             fail(ErrorCode::invalid_argument, "postgres connection lost while holding a lock");
@@ -623,41 +633,51 @@ auto PgStore::with_reconnect(Fn fn) -> decltype(fn()) {
 
 std::uint64_t PgStore::next_id() {
     return with_reconnect([&] {
-        pqxx::work tx(conn_->get());
+        PgStore::TxLease lease(*conn_);
+        auto& tx = lease.get();
         auto rows = sql_exec(tx, "SELECT nextval('app.entity_id_seq')");
         if (rows.empty()) fail(ErrorCode::invalid_argument, "could not allocate entity id");
-        tx.commit();
+        lease.commit();
         return rows[0][0].as<std::uint64_t>();
     });
 }
 
 void PgStore::lock_user(const UserId& user_id) {
     with_reconnect([&] {
+        if (conn_->request_tx_) fail(ErrorCode::invalid_argument, "postgres request transaction already open");
         std::string key = user_id.empty() ? std::string("swasthyam-catalog") : user_id;
-        pqxx::work tx(conn_->get());
-        sql_exec(tx, "SELECT pg_advisory_lock(hashtextextended($1, 8723))", key);
-        tx.commit();
+        conn_->request_tx_ = std::make_unique<pqxx::work>(conn_->get());
+        conn_->request_tx_->exec("SET TIME ZONE 'UTC'");
+        sql_exec(*conn_->request_tx_, "SELECT pg_advisory_xact_lock(hashtextextended($1, 8723))", key);
     });
     session_lock_held_ = true;
 }
 
 void PgStore::unlock_user(const UserId& user_id) {
-    session_lock_held_ = false;
+    (void)user_id;
     try {
-        with_reconnect([&] {
-            std::string key = user_id.empty() ? std::string("swasthyam-catalog") : user_id;
-            pqxx::work tx(conn_->get());
-            sql_exec(tx, "SELECT pg_advisory_unlock(hashtextextended($1, 8723))", key);
-            tx.commit();
-        });
+        if (conn_->request_tx_) {
+            conn_->request_tx_->commit();
+            conn_->request_tx_.reset();
+        }
     } catch (...) {
+        conn_->request_tx_.reset();
+        session_lock_held_ = false;
+        throw;
     }
+    session_lock_held_ = false;
+}
+
+void PgStore::abort_user() {
+    conn_->request_tx_.reset();
+    session_lock_held_ = false;
 }
 
 void PgStore::load_catalog(std::vector<CatalogFood>& catalog) {
     with_reconnect([&] {
     catalog.clear();
-    pqxx::work tx(conn_->get());
+    TxLease lease(*conn_);
+    auto& tx = lease.get();
     auto rows = tx.exec(
         "SELECT id, source, source_id, name, aliases::text, "
         "calories, protein_g, carbs_g, fat_g, saturated_fat_g, trans_fat_g, "
@@ -676,13 +696,14 @@ void PgStore::load_catalog(std::vector<CatalogFood>& catalog) {
         food.owner_id = opt_text(row[19]);
         catalog.push_back(std::move(food));
     }
-    tx.commit();
+    lease.commit();
     });
 }
 
 void PgStore::save_catalog(const std::vector<CatalogFood>& catalog) {
     with_reconnect([&] {
-    pqxx::work tx(conn_->get());
+    TxLease lease(*conn_);
+    auto& tx = lease.get();
     tx.exec("DELETE FROM food.catalog");
     for (const auto& food : catalog) {
         if (food.owner_id) {
@@ -707,7 +728,7 @@ void PgStore::save_catalog(const std::vector<CatalogFood>& catalog) {
             "$1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,$20)",
             p);
     }
-    tx.commit();
+    lease.commit();
     });
 }
 
@@ -725,7 +746,8 @@ void PgStore::load_user(const UserId& user_id, PgSnapshot& snap) {
     snap.goals.erase(user_id);
     snap.goal_history.erase(user_id);
 
-    pqxx::work tx(conn_->get());
+    TxLease lease(*conn_);
+    auto& tx = lease.get();
     auto profiles = sql_exec(tx, 
         "SELECT timezone, timezone_saved, weight_unit, length_unit, alcohol_tracking, "
         "activity_credit_pct, language FROM app.profiles WHERE user_id = $1",
@@ -916,13 +938,14 @@ void PgStore::load_user(const UserId& user_id, PgSnapshot& snap) {
     for (const auto& row : history) {
         snap.goal_history[user_id].push_back({row[0].as<std::string>(), read_goals(row, 1)});
     }
-    tx.commit();
+    lease.commit();
     });
 }
 
 void PgStore::save_user(const UserId& user_id, const PgSnapshot& snap) {
     with_reconnect([&] {
-    pqxx::work tx(conn_->get());
+    TxLease lease(*conn_);
+    auto& tx = lease.get();
     sql_exec(tx, "INSERT INTO app.users(id, email) VALUES ($1, NULL) ON CONFLICT (id) DO NOTHING", user_id);
 
     auto profile_it = snap.profiles.find(user_id);
@@ -1186,16 +1209,17 @@ void PgStore::save_user(const UserId& user_id, const PgSnapshot& snap) {
         }
     }
 
-    tx.commit();
+    lease.commit();
     });
 }
 
 void PgStore::delete_user(const UserId& user_id) {
     with_reconnect([&] {
-        pqxx::work tx(conn_->get());
+        PgStore::TxLease lease(*conn_);
+        auto& tx = lease.get();
         sql_exec(tx, "DELETE FROM food.catalog WHERE owner_id = $1", user_id);
         sql_exec(tx, "DELETE FROM app.users WHERE id = $1", user_id);
-        tx.commit();
+        lease.commit();
     });
 }
 

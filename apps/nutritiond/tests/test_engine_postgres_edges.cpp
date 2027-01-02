@@ -2,12 +2,15 @@
 #include "support.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 using namespace swasthyam;
 
@@ -66,6 +69,44 @@ Engine open_postgres(FrozenClock& clock) {
 void reset_user(Engine& engine, const UserId& user_id) {
     engine.delete_account(user_id);
     REQUIRE_OK(engine.ensure_profile(user_id));
+}
+
+std::string sleep_trigger_count() {
+    return psql_query("SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'pg_test_sleep_meal'");
+}
+
+struct SleepMealTriggerGuard {
+    SleepMealTriggerGuard() {
+        psql_query(
+            "CREATE OR REPLACE FUNCTION app.pg_test_sleep_meal() RETURNS trigger AS $$ "
+            "BEGIN PERFORM pg_sleep(2); RETURN NEW; END; $$ LANGUAGE plpgsql");
+        psql_query("DROP TRIGGER IF EXISTS pg_test_sleep_meal ON app.meals");
+        psql_query(
+            "CREATE TRIGGER pg_test_sleep_meal BEFORE INSERT ON app.meals "
+            "FOR EACH ROW EXECUTE PROCEDURE app.pg_test_sleep_meal()");
+    }
+    ~SleepMealTriggerGuard() {
+        try {
+            psql_query("DROP TRIGGER IF EXISTS pg_test_sleep_meal ON app.meals");
+            psql_query("DROP FUNCTION IF EXISTS app.pg_test_sleep_meal()");
+        } catch (...) {
+        }
+    }
+    SleepMealTriggerGuard(const SleepMealTriggerGuard&) = delete;
+    SleepMealTriggerGuard& operator=(const SleepMealTriggerGuard&) = delete;
+};
+
+std::string pgbouncer_bin() {
+    if (std::FILE* pipe = popen("command -v pgbouncer || true", "r")) {
+        std::array<char, 256> buf{};
+        std::string out;
+        if (fgets(buf.data(), static_cast<int>(buf.size()), pipe)) out += buf.data();
+        pclose(pipe);
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+        if (!out.empty()) return out;
+    }
+    if (access("/usr/sbin/pgbouncer", X_OK) == 0) return "/usr/sbin/pgbouncer";
+    return {};
 }
 
 }  // namespace
@@ -231,45 +272,40 @@ TEST(postgres_reconnect_during_locked_write_does_not_retry_unlocked) {
     engine.delete_account(user);
     REQUIRE_OK(engine.ensure_profile(user));
 
-    psql_query(
-        "CREATE OR REPLACE FUNCTION app.pg_test_sleep_meal() RETURNS trigger AS $$ "
-        "BEGIN PERFORM pg_sleep(2); RETURN NEW; END; $$ LANGUAGE plpgsql");
-    psql_query("DROP TRIGGER IF EXISTS pg_test_sleep_meal ON app.meals");
-    psql_query(
-        "CREATE TRIGGER pg_test_sleep_meal BEFORE INSERT ON app.meals "
-        "FOR EACH ROW EXECUTE PROCEDURE app.pg_test_sleep_meal()");
+    {
+        SleepMealTriggerGuard guard;
+        std::string error;
+        std::thread worker([&] {
+            try {
+                auto logged = engine.log_meal(user, meal_req("during drop", macros(210, 8, 30, 4)));
+                if (!logged.ok()) error = logged.error().message();
+            } catch (const std::exception& ex) {
+                error = ex.what();
+            }
+        });
 
-    std::string error;
-    std::thread worker([&] {
-        try {
-            auto logged = engine.log_meal(user, meal_req("during drop", macros(210, 8, 30, 4)));
-            if (!logged.ok()) error = logged.error().message();
-        } catch (const std::exception& ex) {
-            error = ex.what();
+        bool saw_sleep = false;
+        for (int i = 0; i < 40; ++i) {
+            std::string sleeping = psql_query(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE query ILIKE '%pg_sleep%' "
+                "OR query ILIKE '%INSERT INTO app.meals%'");
+            if (sleeping != "0") {
+                saw_sleep = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-    });
-
-    bool saw_sleep = false;
-    for (int i = 0; i < 40; ++i) {
-        std::string sleeping = psql_query(
-            "SELECT COUNT(*) FROM pg_stat_activity WHERE query ILIKE '%pg_sleep%' "
-            "OR query ILIKE '%INSERT INTO app.meals%'");
-        if (sleeping != "0") {
-            saw_sleep = true;
-            break;
+        if (saw_sleep) {
+            psql_query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                "AND usename = current_user");
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        worker.join();
+        CHECK(saw_sleep);
+        CHECK(!error.empty());
     }
-    CHECK(saw_sleep);
-    psql_query(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND pid <> pg_backend_pid() "
-        "AND usename = current_user");
-    worker.join();
-    CHECK(!error.empty());
-
-    psql_query("DROP TRIGGER IF EXISTS pg_test_sleep_meal ON app.meals");
-    psql_query("DROP FUNCTION IF EXISTS app.pg_test_sleep_meal()");
+    CHECK_EQ(sleep_trigger_count(), "0");
 
     auto recovered = open_postgres(clock);
     auto today = recovered.get_meals_today(user);
@@ -280,6 +316,96 @@ TEST(postgres_reconnect_during_locked_write_does_not_retry_unlocked) {
     REQUIRE_OK(again);
     CHECK(again.value().size() >= 1u);
     CHECK(again.value().size() <= 2u);
+}
+
+TEST(postgres_sleep_trigger_is_dropped_after_a_failed_check) {
+    if (!postgres_configured()) return;
+    try {
+        SleepMealTriggerGuard guard;
+        CHECK_EQ(sleep_trigger_count(), "1");
+        throw CheckFail{__FILE__, __LINE__, "forced failure while the sleep trigger is installed"};
+    } catch (const CheckFail& fail) {
+        CHECK(fail.message.find("forced failure") != std::string::npos);
+    }
+    CHECK_EQ(sleep_trigger_count(), "0");
+}
+
+TEST(postgres_transaction_pooler_overlapping_writes_keep_both_meals) {
+    if (!postgres_configured()) return;
+    std::string bin = pgbouncer_bin();
+    if (bin.empty()) {
+        throw CheckFail{__FILE__, __LINE__, "pgbouncer is required to prove transaction-mode locking"};
+    }
+    std::string url = env_or_empty("DATABASE_URL");
+    if (url.empty()) {
+        throw CheckFail{__FILE__, __LINE__, "DATABASE_URL is required for the pooler test"};
+    }
+
+    const std::string dir = "/tmp/swasthyam-pgbouncer-test";
+    std::system(("mkdir -p " + dir).c_str());
+    {
+        std::ofstream userlist(dir + "/userlist.txt");
+        userlist << "\"swasthyam\" \"swasthyam\"\n";
+        std::ofstream ini(dir + "/pgbouncer.ini");
+        ini << "[databases]\n"
+            << "swasthyam = host=127.0.0.1 port=5432 dbname=swasthyam\n\n"
+            << "[pgbouncer]\n"
+            << "listen_addr = 127.0.0.1\n"
+            << "listen_port = 6433\n"
+            << "auth_type = plain\n"
+            << "auth_file = " << dir << "/userlist.txt\n"
+            << "pool_mode = transaction\n"
+            << "max_prepared_statements = 100\n"
+            << "ignore_startup_parameters = extra_float_digits\n"
+            << "pidfile = " << dir << "/pgbouncer.pid\n"
+            << "logfile = " << dir << "/pgbouncer.log\n";
+    }
+    std::system(("pkill -f 'pgbouncer " + dir + "/pgbouncer.ini' || true").c_str());
+    int started = std::system((bin + " -d " + dir + "/pgbouncer.ini").c_str());
+    CHECK_EQ(started, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    struct StopPooler {
+        std::string dir;
+        ~StopPooler() {
+            std::system(("pkill -f 'pgbouncer " + dir + "/pgbouncer.ini' || true").c_str());
+        }
+    } stop{dir};
+
+    FrozenClock clock{kNoonIstMs};
+    const std::string user = "pg-pooler-user";
+    const std::string pool_url = "postgresql://swasthyam:swasthyam@127.0.0.1:6433/swasthyam";
+    {
+        auto setup = Engine::postgres(clock, url);
+        reset_user(setup, user);
+    }
+
+    auto first = Engine::postgres(clock, pool_url);
+    auto second = Engine::postgres(clock, pool_url);
+    std::atomic<int> ready{0};
+    std::string err_a;
+    std::string err_b;
+    std::thread a([&] {
+        ready.fetch_add(1);
+        while (ready.load() < 2) std::this_thread::yield();
+        auto logged = first.log_meal(user, meal_req("pooler meal a", macros(210, 8, 30, 4)));
+        if (!logged.ok()) err_a = logged.error().message();
+    });
+    std::thread b([&] {
+        ready.fetch_add(1);
+        while (ready.load() < 2) std::this_thread::yield();
+        auto logged = second.log_meal(user, meal_req("pooler meal b", macros(180, 6, 20, 5)));
+        if (!logged.ok()) err_b = logged.error().message();
+    });
+    a.join();
+    b.join();
+    CHECK(err_a.empty());
+    CHECK(err_b.empty());
+
+    auto reader = Engine::postgres(clock, pool_url);
+    auto today = reader.get_meals_today(user);
+    REQUIRE_OK(today);
+    CHECK_EQ(today.value().size(), 2u);
 }
 
 TEST(postgres_kolkata_session_keeps_utc_meal_instant_on_read) {

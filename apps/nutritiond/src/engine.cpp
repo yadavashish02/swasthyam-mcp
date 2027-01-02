@@ -98,7 +98,7 @@ struct Engine::Impl {
             user_dirty = false;
             sync_depth = 1;
         } catch (...) {
-            pg->unlock_user(locked_user);
+            pg->abort_user();
             holding_lock = false;
             locked_user.clear();
             throw;
@@ -119,7 +119,7 @@ struct Engine::Impl {
             try {
                 if (persist) flush();
             } catch (...) {
-                if (holding_lock) pg->unlock_user(locked_user);
+                if (holding_lock) pg->abort_user();
                 holding_lock = false;
                 sync_user.clear();
                 locked_user.clear();
@@ -127,7 +127,18 @@ struct Engine::Impl {
                 user_dirty = false;
                 throw;
             }
-            if (holding_lock) pg->unlock_user(locked_user);
+            if (holding_lock) {
+                try {
+                    pg->unlock_user(locked_user);
+                } catch (...) {
+                    holding_lock = false;
+                    sync_user.clear();
+                    locked_user.clear();
+                    catalog_dirty = false;
+                    user_dirty = false;
+                    throw;
+                }
+            }
             holding_lock = false;
             sync_user.clear();
             locked_user.clear();

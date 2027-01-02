@@ -42,6 +42,7 @@ public:
     std::uint64_t next_id();
     void lock_user(const UserId& user_id);
     void unlock_user(const UserId& user_id);
+    void abort_user();
     void load_user(const UserId& user_id, PgSnapshot& snap);
     void save_user(const UserId& user_id, const PgSnapshot& snap);
     void delete_user(const UserId& user_id);
@@ -50,6 +51,7 @@ public:
 
 private:
     struct Conn;
+    struct TxLease;
     std::unique_ptr<Conn> conn_;
     bool session_lock_held_ = false;
     template <typename Fn>
