@@ -143,6 +143,13 @@ class Engine {
 public:
     static Engine in_memory(Clock& clock);
 
+    // Standard Postgres. conninfo is a DATABASE_URL / postgres URI or a
+    // libpq keyword string. Hosted Postgres such as Supabase uses the same
+    // entry point. Throws until the persistence slice lands.
+    static Engine postgres(Clock& clock, std::string_view conninfo);
+    // DATABASE_URL if set, otherwise libpq PGHOST / PGDATABASE / PGUSER / ...
+    static Engine postgres_from_env(Clock& clock);
+
     Engine(Engine&&) noexcept;
     Engine& operator=(Engine&&) noexcept;
     ~Engine();

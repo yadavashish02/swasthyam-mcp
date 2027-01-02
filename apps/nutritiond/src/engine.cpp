@@ -263,6 +263,14 @@ Engine Engine::in_memory(Clock& clock) {
     return Engine(std::move(impl));
 }
 
+Engine Engine::postgres(Clock&, std::string_view) {
+    throw Error(ErrorCode::not_implemented, "Engine::postgres is not implemented");
+}
+
+Engine Engine::postgres_from_env(Clock& clock) {
+    return postgres(clock, "");
+}
+
 Engine::Engine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Engine::Engine(Engine&&) noexcept = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;

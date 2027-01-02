@@ -1,0 +1,39 @@
+name: C++ Postgres tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cpp-postgres-tests:
+    name: C++ Postgres tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: swasthyam
+          POSTGRES_PASSWORD: swasthyam
+          POSTGRES_DB: swasthyam
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://swasthyam:swasthyam@localhost:5432/swasthyam
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install psql
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Run C++ tests against Postgres
+        run: make test-cpp
