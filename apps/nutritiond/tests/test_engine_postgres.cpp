@@ -1,6 +1,8 @@
 #include "harness.hpp"
 #include "support.hpp"
 
+#include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -55,6 +57,36 @@ Engine open_postgres(FrozenClock& clock) {
 void reset_user(Engine& engine, const UserId& user_id) {
     engine.delete_account(user_id);
     REQUIRE_OK(engine.ensure_profile(user_id));
+}
+
+std::string shell_quote(const std::string& value) {
+    std::string out = "'";
+    for (char c : value) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+}
+
+std::string psql_query(const std::string& sql) {
+    std::string cmd = "psql -v ON_ERROR_STOP=1 -At";
+    std::string url = env_or_empty("DATABASE_URL");
+    if (!url.empty()) cmd += " " + shell_quote(url);
+    cmd += " -c " + shell_quote(sql);
+    std::array<char, 256> buf{};
+    std::string out;
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) {
+        throw CheckFail{__FILE__, __LINE__, "could not start psql for schema checks"};
+    }
+    while (fgets(buf.data(), static_cast<int>(buf.size()), pipe)) out += buf.data();
+    int status = pclose(pipe);
+    if (status != 0) {
+        throw CheckFail{__FILE__, __LINE__, "psql schema check failed: " + out};
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
 }
 
 }  // namespace
@@ -264,6 +296,52 @@ TEST(postgres_activity_and_body_survive_reconnect) {
     REQUIRE_OK(body);
     CHECK_EQ(body.value().size(), 1u);
     CHECK_EQ(body.value()[0].value_mm, 800);
+}
+
+// SWA-4 identity: app.users is keyed by Google sub, stores email for display,
+// and has no password or credential columns. Nutrition rows reference app.users.
+TEST(postgres_users_are_keyed_by_google_sub_without_passwords) {
+    if (skip_postgres()) return;
+    FrozenClock clock{kNoonIstMs};
+    const std::string google_sub = "google-sub-118233445566";
+    {
+        auto engine = open_postgres(clock);
+        reset_user(engine, google_sub);
+        REQUIRE_OK(engine.log_meal(google_sub, meal_req("idli", macros(180, 6, 36, 2))));
+    }
+
+    CHECK_EQ(psql_query("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name IN ('app','food')"),
+             "2");
+    CHECK_EQ(psql_query(
+                 "SELECT COUNT(*) FROM information_schema.columns "
+                 "WHERE table_schema = 'app' AND table_name = 'users' AND column_name = 'email'"),
+             "1");
+    CHECK_EQ(psql_query(
+                 "SELECT COUNT(*) FROM information_schema.columns "
+                 "WHERE table_schema = 'app' AND table_name = 'users' AND column_name IN "
+                 "('password','passwd','password_hash','credential','credentials','secret')"),
+             "0");
+    CHECK_EQ(psql_query(
+                 "SELECT COUNT(*) FROM pg_constraint c "
+                 "JOIN pg_class src ON src.oid = c.conrelid "
+                 "JOIN pg_namespace n ON n.oid = src.relnamespace "
+                 "JOIN pg_class dst ON dst.oid = c.confrelid "
+                 "JOIN pg_namespace dn ON dn.oid = dst.relnamespace "
+                 "WHERE c.contype = 'f' AND n.nspname = 'app' AND src.relname = 'meals' "
+                 "AND dn.nspname = 'app' AND dst.relname = 'users'"),
+             "1");
+    CHECK_EQ(psql_query(
+                 "SELECT COUNT(*) FROM pg_constraint c "
+                 "JOIN pg_class dst ON dst.oid = c.confrelid "
+                 "JOIN pg_namespace dn ON dn.oid = dst.relnamespace "
+                 "WHERE c.contype = 'f' AND dn.nspname = 'auth' AND dst.relname = 'users'"),
+             "0");
+
+    auto engine = open_postgres(clock);
+    auto today = engine.get_meals_today(google_sub);
+    REQUIRE_OK(today);
+    CHECK_EQ(today.value().size(), 1u);
+    CHECK_EQ(today.value()[0].user_id, google_sub);
 }
 
 TEST(postgres_catalog_search_survives_reconnect) {
