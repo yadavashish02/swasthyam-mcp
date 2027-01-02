@@ -145,7 +145,7 @@ public:
 
     // Standard Postgres. conninfo is a DATABASE_URL / postgres URI or a
     // libpq keyword string. Hosted Postgres such as Supabase uses the same
-    // entry point. Throws until the persistence slice lands.
+    // entry point. Applies pending files in db/migrations.
     static Engine postgres(Clock& clock, std::string_view conninfo);
     // DATABASE_URL if set, otherwise libpq PGHOST / PGDATABASE / PGUSER / ...
     static Engine postgres_from_env(Clock& clock);
@@ -262,6 +262,7 @@ public:
 
 private:
     struct Impl;
+    struct PersistScope;
     explicit Engine(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };

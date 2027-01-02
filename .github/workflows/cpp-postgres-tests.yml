@@ -32,8 +32,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Install psql
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Install libpqxx, psql, and pgbouncer
+        run: sudo apt-get update && sudo apt-get install -y libpqxx-dev postgresql-client pgbouncer
 
       - name: Run C++ tests against Postgres
         run: make test-cpp
